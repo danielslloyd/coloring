@@ -8,8 +8,11 @@ The SVGlines page (online or local) calls it at http://127.0.0.1:8790 when it is
 
 Endpoints
     GET  /health  -> {"ok": true, "ready": bool, "model": "..."}
-    POST /svg     <- {"image": "data:image/png;base64,...", "temperature": 0}
-                  -> {"svg": "<svg ...>...</svg>", "seconds": 12.3}
+    POST /svg     <- {"image": "data:image/png;base64,...", "temperature": 0, "stream": false}
+                  -> {"svg": "<svg ...>...</svg>", "seconds": 12.3, "stopped": null}
+                  With "stream": true the reply is newline-delimited JSON: {"partial": svg}
+                  lines about every 1.5 s, then the final line. "stopped" is "loop" when a
+                  repetition loop was cut off, "length" when the token limit was reached.
 """
 import argparse
 import base64
@@ -95,38 +98,148 @@ def prepare(image):
     return padded, (x0, y0, x0 + nw, y0 + nh), (w, h)
 
 
-def generate(padded, temperature):
+class Job:
+    """One image's generation: the text so far, and a flag that stops it."""
+
+    def __init__(self):
+        self.text = ""
+        self.cancel = False
+        self.stopped = None  # None, "loop", or "client"
+
+
+def stream_tokens(padded, temperature, job):
+    """Yield the model's text as it is written. Stops when job.cancel is set."""
+    import queue
+
     import torch
+    from transformers import StoppingCriteria, StoppingCriteriaList, TextIteratorStreamer
 
     model, tok = state["model"], state["tokenizer"]
     original = model.generate
+    streamer = TextIteratorStreamer(tok, skip_prompt=True, skip_special_tokens=False, timeout=0.5)
+
+    class Cancel(StoppingCriteria):
+        def __call__(self, input_ids, scores, **kwargs):
+            return job.cancel
 
     def patched(*args, **kwargs):
         kwargs.pop("temperature", None)
-        kwargs.update(max_new_tokens=30000, no_repeat_ngram_size=0, repetition_penalty=1)
+        kwargs.update(max_new_tokens=30000, no_repeat_ngram_size=0, repetition_penalty=1,
+                      streamer=streamer, stopping_criteria=StoppingCriteriaList([Cancel()]))
         if temperature and temperature > 0:
             kwargs.update(do_sample=True, temperature=float(temperature))
         else:
             kwargs.update(do_sample=False)
         return original(*args, **kwargs)
 
+    failure = []
+
+    def run(path, tmp):
+        try:
+            with torch.inference_mode():
+                model.infer(
+                    tok, prompt="<image> SVG:", image_file=str(path), output_path=tmp,
+                    base_size=CANVAS, image_size=CANVAS, crop_mode=False, eval_mode=True,
+                )
+        except Exception as e:
+            failure.append(e)
+            streamer.end()
+
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp) / "input.png"
         padded.save(path)
         model.generate = patched
+        worker = threading.Thread(target=run, args=(path, tmp), daemon=True)
         try:
-            with torch.inference_mode():
-                raw = model.infer(
-                    tok, prompt="<image> SVG:", image_file=str(path), output_path=tmp,
-                    base_size=CANVAS, image_size=CANVAS, crop_mode=False, eval_mode=True,
-                )
+            worker.start()
+            it = iter(streamer)
+            while True:
+                try:
+                    yield next(it)
+                except StopIteration:
+                    break
+                except queue.Empty:
+                    if not worker.is_alive():
+                        break
         finally:
+            job.cancel = True  # if the caller stopped early, stop the GPU too
+            worker.join()
             model.generate = original
             torch.cuda.empty_cache()  # give the VRAM back between images
-    m = re.search(r"<svg\b.*?</svg>", raw or "", re.DOTALL)
-    if not m:
-        raise ValueError("The model did not finish an SVG (try again, or a temperature of 0.5 for photos).")
-    return m.group(0)
+    if failure:
+        raise failure[0]
+
+
+LOOP_TAIL = 400
+
+
+def loop_start(text):
+    """If the text ends in a repetition loop, return where to cut it (after the first copy)."""
+    if len(text) < 6 * LOOP_TAIL:
+        return None
+    tail = text[-LOOP_TAIL:]
+    first = text.find(tail)
+    if first < 0 or first + LOOP_TAIL >= len(text) - LOOP_TAIL:
+        return None
+    if text.count(tail, first, len(text) - 1) >= 3:  # the same 400 characters, three times over
+        return first + LOOP_TAIL
+    return None
+
+
+TAG = re.compile(r"<(/?)([A-Za-z][\w:.-]*)[^<>]*?(/?)>")
+
+
+def close_partial(text):
+    """Turn unfinished SVG text into a valid SVG: drop the half-written element, close the rest."""
+    i = text.find("<svg")
+    if i < 0:
+        return None
+    text = text[i:]
+    done = text.find("</svg>")
+    if done >= 0:
+        return text[:done + 6]
+    stack, keep = [], 0
+    for m in TAG.finditer(text):
+        closing, name, selfclose = m.group(1), m.group(2), m.group(3)
+        if closing:
+            if stack and stack[-1] == name:
+                stack.pop()
+        elif not selfclose:
+            stack.append(name)
+        keep = m.end()
+        if not stack:
+            break
+    if not stack:
+        return None
+    return text[:keep] + "".join(f"</{n}>" for n in reversed(stack))
+
+
+def generate(padded, temperature, job=None, on_partial=None, every=1.5):
+    """Run the model, calling on_partial(svg_text) with a valid partial SVG about every `every` s.
+    A repetition loop is cut off and the SVG up to it is returned."""
+    job = job or Job()
+    last = time.time()
+    for piece in stream_tokens(padded, temperature, job):
+        job.text += piece
+        if "</svg>" in job.text:
+            job.cancel = True
+            break
+        cut = loop_start(job.text)
+        if cut:
+            job.text, job.stopped, job.cancel = job.text[:cut], "loop", True
+            print("Stopped a repetition loop.", flush=True)
+            break
+        if on_partial and time.time() - last > every:
+            last = time.time()
+            partial = close_partial(job.text)
+            if partial:
+                on_partial(partial)  # raises if the browser went away
+    svg = close_partial(job.text)
+    if not svg:
+        raise ValueError("The model did not write an SVG (try again, or a temperature of 0.5 for photos).")
+    if "</svg>" not in job.text and not job.stopped:
+        job.stopped = "length"
+    return svg
 
 
 def crop_to_content(svg_text, box, size):
@@ -189,14 +302,63 @@ class Handler(BaseHTTPRequestHandler):
             data = req["image"].split(",", 1)[-1]
             image = Image.open(io.BytesIO(base64.b64decode(data)))
             padded, box, size = prepare(image)
-            t0 = time.time()
+        except Exception as e:
+            return self.reply(400, {"error": f"{type(e).__name__}: {e}"})
+        temperature = req.get("temperature", 0)
+        if req.get("stream"):
+            return self.stream_svg(padded, box, size, temperature)
+        t0 = time.time()
+        job = Job()
+        try:
             with gpu_lock:  # one image at a time on the GPU
-                svg = generate(padded, req.get("temperature", 0))
-            svg = crop_to_content(svg, box, size)
-            print(f"SVG for a {size[0]}x{size[1]} image in {time.time() - t0:.1f} s ({len(svg) // 1024} KB)", flush=True)
-            self.reply(200, {"svg": svg, "seconds": round(time.time() - t0, 1)})
+                svg = crop_to_content(generate(padded, temperature, job), box, size)
+            self.done(size, svg, t0, job)
+            self.reply(200, {"svg": svg, "seconds": round(time.time() - t0, 1), "stopped": job.stopped})
         except Exception as e:
             self.reply(500, {"error": f"{type(e).__name__}: {e}"})
+
+    def stream_svg(self, padded, box, size, temperature):
+        """Newline-delimited JSON: {"partial": svg, "seconds": s} lines while the model writes,
+        then one {"svg": ..., "seconds": ..., "stopped": ...} or {"error": ...} line.
+        Closing the connection stops the generation."""
+        self.send_response(200)
+        self.cors()
+        self.send_header("Content-Type", "application/x-ndjson")
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        t0 = time.time()
+        job = Job()
+
+        def send(obj):
+            self.wfile.write((json.dumps(obj) + "\n").encode())
+            self.wfile.flush()
+
+        def on_partial(svg):
+            try:
+                send({"partial": crop_to_content(svg, box, size), "seconds": round(time.time() - t0, 1)})
+            except ET.ParseError:
+                pass  # not a parsable prefix yet; the next one will be
+            except OSError:
+                job.stopped = "client"
+                raise
+
+        try:
+            with gpu_lock:
+                svg = crop_to_content(generate(padded, temperature, job, on_partial), box, size)
+            self.done(size, svg, t0, job)
+            send({"svg": svg, "seconds": round(time.time() - t0, 1), "stopped": job.stopped})
+        except OSError:
+            print(f"Browser stopped waiting after {time.time() - t0:.0f} s; generation stopped.", flush=True)
+        except Exception as e:
+            try:
+                send({"error": f"{type(e).__name__}: {e}"})
+            except OSError:
+                pass
+
+    def done(self, size, svg, t0, job):
+        note = f", stopped: {job.stopped}" if job.stopped else ""
+        print(f"SVG for a {size[0]}x{size[1]} image in {time.time() - t0:.1f} s "
+              f"({len(svg) // 1024} KB{note})", flush=True)
 
     def log_message(self, fmt, *args):
         print("%s - %s" % (self.address_string(), fmt % args), flush=True)

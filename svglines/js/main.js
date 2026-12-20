@@ -9,7 +9,7 @@ const els = {
   lambda: $('lambda'), lambdaOut: $('lambdaOut'), effort: $('effort'), maxDim: $('maxDim'), invert: $('invert'),
   imageType: $('imageType'), colorOpts: $('colorOpts'), merge: $('merge'), mergeOut: $('mergeOut'),
   bwMin: $('bwMin'), bwMax: $('bwMax'), modelStatus: $('modelStatus'), serverUrl: $('serverUrl'), temp: $('temp'),
-  downloadColor: $('downloadColor'),
+  downloadColor: $('downloadColor'), stopModel: $('stopModel'),
 };
 
 let source = null;   // { canvas, name, outW, outH, drawable, w, h, svgText }
@@ -24,6 +24,8 @@ let rerunTimer = 0;
 let modelNote = '';     // how the color SVG was made (or why it wasn't)
 let colorSVG = null;    // color SVG from the local model, for download
 let lastFile = null;    // the file as loaded, so switching image type can start over from it
+let loadSeq = 0;        // bumps on every load, so a slow model reply for an older file is dropped
+let modelCtrl = null;   // aborts the running model request
 
 const lambdaValue = () => 0.5 * Math.pow(10, Number(els.lambda.value) / 40);
 
@@ -44,8 +46,11 @@ async function loadImageFile(blob, name) {
   modelNote = '';
   colorSVG = null;
   lastFile = { blob, name };
+  const seq = ++loadSeq;
+  modelCtrl?.abort();
   if (!isSVG && els.imageType.value === 'color') {
     const svg = await colorSVGFromModel(blob, name);
+    if (seq !== loadSeq) return; // another image was loaded meanwhile
     if (svg) {
       colorSVG = svg;
       blob = new Blob([svg], { type: 'image/svg+xml' });
@@ -74,21 +79,97 @@ async function colorSVGFromModel(blob, name) {
     const c = document.createElement('canvas');
     c.width = Math.round(img.naturalWidth * s); c.height = Math.round(img.naturalHeight * s);
     c.getContext('2d').drawImage(img, 0, 0, c.width, c.height);
-    setStatus(`${name}: generating a color SVG with the local model (can take up to a minute)…`);
+    setStatus(`${name}: generating a color SVG with the local model…`);
     const t0 = performance.now();
-    const res = await fetch(serverUrl() + '/svg', {
-      method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ image: c.toDataURL('image/png'), temperature: Number(els.temp.value) || 0 }),
-    });
-    const data = await res.json();
-    if (!res.ok || !data.svg) throw new Error(data.error || `HTTP ${res.status}`);
-    modelNote = `Color SVG from local model in ${((performance.now() - t0) / 1000).toFixed(0)} s`;
-    return data.svg;
+    const ctrl = new AbortController();
+    modelCtrl = ctrl;
+    let latest = null, final = null, stoppedByUser = false;
+    els.fit.innerHTML = '';
+    els.err.getContext('2d').clearRect(0, 0, els.err.width, els.err.height);
+    els.stopModel.classList.remove('hidden');
+    els.stopModel.onclick = () => { stoppedByUser = true; ctrl.abort(); };
+    try {
+      const res = await fetch(serverUrl() + '/svg', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, signal: ctrl.signal,
+        body: JSON.stringify({ image: c.toDataURL('image/png'), temperature: Number(els.temp.value) || 0, stream: true }),
+      });
+      if (!res.ok) {
+        const data = await res.json().catch(() => ({}));
+        throw new Error(data.error || `HTTP ${res.status}`);
+      }
+      // Newline-delimited JSON: partial SVGs while the model writes, then the final one.
+      const reader = res.body.getReader();
+      const dec = new TextDecoder();
+      let buf = '';
+      for (;;) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buf += dec.decode(value, { stream: true });
+        let nl;
+        while ((nl = buf.indexOf('\n')) >= 0) {
+          const line = buf.slice(0, nl).trim();
+          buf = buf.slice(nl + 1);
+          if (!line) continue;
+          const msg = JSON.parse(line);
+          if (msg.error) throw new Error(msg.error);
+          if (msg.svg) final = msg;
+          else if (msg.partial) {
+            latest = msg.partial;
+            drawPreview(latest, img.naturalWidth, img.naturalHeight);
+            setStatus(`${name}: the local model is drawing… ${countShapes(latest)} shapes after ${Math.round(msg.seconds)} s`);
+          }
+        }
+      }
+    } catch (err) {
+      if (!(stoppedByUser && err.name === 'AbortError')) throw err;
+    } finally {
+      if (modelCtrl === ctrl) { modelCtrl = null; els.stopModel.classList.add('hidden'); }
+    }
+    const secs = ((performance.now() - t0) / 1000).toFixed(0);
+    if (stoppedByUser) {
+      if (!latest) throw new Error('stopped before it drew anything');
+      modelNote = `Stopped the local model after ${secs} s and used the ${countShapes(latest)} shapes it had drawn`;
+      return latest;
+    }
+    if (!final) throw new Error('the server closed the connection');
+    modelNote = `Color SVG from local model in ${secs} s` +
+      (final.stopped === 'loop' ? ' (it started repeating itself, so the repeats were cut off)' :
+       final.stopped === 'length' ? ' (it hit the length limit, so parts may be missing)' : '');
+    return final.svg;
   } catch (err) {
+    if (err.name === 'AbortError') return null; // superseded by another image
     modelNote = `Local model failed (${err.message}), so borders come straight from the image colors`;
     return null;
   } finally {
     URL.revokeObjectURL(url);
+  }
+}
+
+const countShapes = (svg) => (svg.match(/<(path|rect|circle|ellipse|polygon|polyline|line)\b/g) || []).length;
+
+let previewBusy = false;
+/** Show a partial color SVG in the Original panel while the model is still writing it. */
+async function drawPreview(svg, w, h) {
+  if (previewBusy) return; // drop frames rather than queue them
+  previewBusy = true;
+  const url = URL.createObjectURL(new Blob([svg], { type: 'image/svg+xml' }));
+  try {
+    const im = new Image();
+    im.src = url;
+    await im.decode();
+    const maxDim = Math.max(100, Number(els.maxDim.value) || 800);
+    const s = Math.min(1, maxDim / Math.max(w, h));
+    const cw = Math.max(1, Math.round(w * s)), ch = Math.max(1, Math.round(h * s));
+    if (els.orig.width !== cw || els.orig.height !== ch) { els.orig.width = cw; els.orig.height = ch; }
+    const g = els.orig.getContext('2d');
+    g.fillStyle = '#fff';
+    g.fillRect(0, 0, cw, ch);
+    g.drawImage(im, 0, 0, cw, ch);
+  } catch {
+    // a partial that doesn't render; the next one will
+  } finally {
+    URL.revokeObjectURL(url);
+    previewBusy = false;
   }
 }
 
