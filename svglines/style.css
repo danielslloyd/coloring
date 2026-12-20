@@ -23,7 +23,7 @@ select { width: 100%; }
 select, input[type=number] { font: inherit; padding: 6px 8px; border: 1px solid var(--line); border-radius: 6px; background: #fff; }
 input[type=number] { width: 80px; }
 label { font-size: 13px; display: flex; gap: 6px; align-items: center; }
-.row { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.row { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; font-size: 13px; }
 .hidden { display: none !important; }
 button { font: inherit; padding: 9px 12px; border-radius: 7px; border: 1px solid var(--accent); background: var(--accent); color: #fff; cursor: pointer; }
 button.secondary { background: #fff; color: var(--accent); }
@@ -46,3 +46,10 @@ figcaption { font-size: 13px; font-weight: 600; margin-bottom: 8px; display: fle
 .legend .miss { background: #e0302f; margin-left: 4px; }
 .legend .extra { background: #2f7de0; margin-left: 8px; }
 @media (max-width: 800px) { main { grid-template-columns: 1fr; } .controls { position: static; } }
+.col { display: flex; flex-direction: column; gap: 6px; align-items: stretch; }
+#colorOpts { margin-top: 6px; }
+.model { border-top: 1px solid var(--line); padding-top: 8px; display: flex; flex-direction: column; gap: 6px; }
+.modelStatus { font-size: 12px; }
+.modelStatus.ok { color: #1d7a3a; }
+.modelStatus.off { color: var(--muted); }
+input[type=text] { font: inherit; font-size: 12px; padding: 4px 6px; border: 1px solid var(--line); border-radius: 6px; flex: 1; min-width: 0; }

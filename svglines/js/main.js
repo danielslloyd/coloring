@@ -7,6 +7,9 @@ const els = {
   status: $('status'), orig: $('orig'), err: $('err'), fit: $('fit'), ghost: $('ghost'), ghostCanvas: $('ghostCanvas'),
   widthMode: $('widthMode'), widthInputs: $('widthInputs'), w1: $('w1'), w2: $('w2'),
   lambda: $('lambda'), lambdaOut: $('lambdaOut'), effort: $('effort'), maxDim: $('maxDim'), invert: $('invert'),
+  imageType: $('imageType'), colorOpts: $('colorOpts'), merge: $('merge'), mergeOut: $('mergeOut'),
+  bwMin: $('bwMin'), bwMax: $('bwMax'), modelStatus: $('modelStatus'), serverUrl: $('serverUrl'), temp: $('temp'),
+  downloadColor: $('downloadColor'),
 };
 
 let source = null;   // { canvas, name, outW, outH, drawable, w, h, svgText }
@@ -17,6 +20,10 @@ let busy = false;        // worker is running a job
 let hasFit = false;      // worker holds a fit that can be re-fitted
 let refitPending = false;
 let refitTimer = 0;
+let rerunTimer = 0;
+let modelNote = '';     // how the color SVG was made (or why it wasn't)
+let colorSVG = null;    // color SVG from the local model, for download
+let lastFile = null;    // the file as loaded, so switching image type can start over from it
 
 const lambdaValue = () => 0.5 * Math.pow(10, Number(els.lambda.value) / 40);
 
@@ -33,6 +40,75 @@ function updateLambda() { els.lambdaOut.textContent = lambdaValue().toFixed(1); 
 /** Draw any browser-decodable image (PNG, JPEG, WebP, GIF, BMP, AVIF, SVG...) to a working canvas. */
 async function loadImageFile(blob, name) {
   const isSVG = blob.type === 'image/svg+xml' || /\.svg$/i.test(name || '');
+  let svgText = null, size = null;
+  modelNote = '';
+  colorSVG = null;
+  lastFile = { blob, name };
+  if (!isSVG && els.imageType.value === 'color') {
+    const svg = await colorSVGFromModel(blob, name);
+    if (svg) {
+      colorSVG = svg;
+      blob = new Blob([svg], { type: 'image/svg+xml' });
+      return loadImageFile2(blob, name, true);
+    }
+  }
+  return loadImageFile2(blob, name, isSVG);
+}
+
+/**
+ * Send an image to the local Unlimited-SVG server. Returns the color SVG text, or null when the
+ * server is not running (then the region pipeline works on the image's own colors).
+ */
+async function colorSVGFromModel(blob, name) {
+  const status = await checkModel();
+  if (!status?.ready) {
+    modelNote = status?.error ? `Local model error: ${status.error}` : 'Local model not running, so borders come straight from the image colors (best for flat-color art)';
+    return null;
+  }
+  const url = URL.createObjectURL(blob);
+  try {
+    const img = new Image();
+    img.src = url;
+    await img.decode();
+    const s = Math.min(1, 2048 / Math.max(img.naturalWidth, img.naturalHeight));
+    const c = document.createElement('canvas');
+    c.width = Math.round(img.naturalWidth * s); c.height = Math.round(img.naturalHeight * s);
+    c.getContext('2d').drawImage(img, 0, 0, c.width, c.height);
+    setStatus(`${name}: generating a color SVG with the local model (can take up to a minute)…`);
+    const t0 = performance.now();
+    const res = await fetch(serverUrl() + '/svg', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ image: c.toDataURL('image/png'), temperature: Number(els.temp.value) || 0 }),
+    });
+    const data = await res.json();
+    if (!res.ok || !data.svg) throw new Error(data.error || `HTTP ${res.status}`);
+    modelNote = `Color SVG from local model in ${((performance.now() - t0) / 1000).toFixed(0)} s`;
+    return data.svg;
+  } catch (err) {
+    modelNote = `Local model failed (${err.message}), so borders come straight from the image colors`;
+    return null;
+  } finally {
+    URL.revokeObjectURL(url);
+  }
+}
+
+const serverUrl = () => els.serverUrl.value.trim().replace(/\/+$/, '');
+
+async function checkModel() {
+  try {
+    const res = await fetch(serverUrl() + '/health', { signal: AbortSignal.timeout(1500) });
+    const s = await res.json();
+    els.modelStatus.textContent = s.ready ? 'Local model: ready' : s.error ? 'Local model: error (see server window)' : 'Local model: loading…';
+    els.modelStatus.className = 'modelStatus ' + (s.ready ? 'ok' : 'off');
+    return s;
+  } catch {
+    els.modelStatus.textContent = 'Local model: not running (photos will use their own colors)';
+    els.modelStatus.className = 'modelStatus off';
+    return null;
+  }
+}
+
+async function loadImageFile2(blob, name, isSVG) {
   let svgText = null, size = null;
   if (isSVG) {
     svgText = await blob.text();
@@ -78,6 +154,7 @@ function setSource(drawable, w, h, name, svgText = null) {
 }
 
 function makeSample() {
+  lastFile = null;
   const c = document.createElement('canvas');
   c.width = 600; c.height = 600;
   const g = c.getContext('2d');
@@ -133,6 +210,12 @@ function options() {
     lambda: lambdaValue(),
     effort: els.effort.value,
     invert: els.invert.checked,
+    imageType: els.imageType.value,
+    color: {
+      mergeDelta: Number(els.merge.value),
+      minWidth: Number(els.bwMin.value) > 0 ? Number(els.bwMin.value) : undefined,
+      maxWidth: Number(els.bwMax.value) > 0 ? Number(els.bwMax.value) : undefined,
+    },
   };
 }
 
@@ -154,7 +237,7 @@ function run() {
     opts: options(), outW: source.outW, outH: source.outH, t0: performance.now(),
   };
   let note = '';
-  if (source.svgText) {
+  if (source.svgText && els.imageType.value !== 'color') {
     try {
       const imp = importSVG(source.svgText, canvas.width, canvas.height);
       if (imp.stroked) {
@@ -170,7 +253,9 @@ function run() {
     }
   }
   msg.type ??= 'fit';
+  if (els.imageType.value === 'color') note = modelNote || (source.svgText ? 'Borders from the SVG\'s colors' : '');
   current = { id: msg.id, t0: msg.t0, note, kind: msg.type };
+  els.downloadColor.classList.toggle('hidden', !(source.svgText && els.imageType.value === 'color'));
   busy = true;
   els.download.disabled = true;
   setStatus(msg.type === 'import' ? 'Importing…' : 'Fitting…');
@@ -201,6 +286,12 @@ function onWorkerMessage(e) {
   if (!current || m.id !== current.id) return;
   const { canvas } = source;
   if (m.type === 'stage') setStatus(m.msg);
+  if (m.type === 'target') {
+    // Show the border drawing the fitter is tracing until the error map replaces it.
+    const T = new Float32Array(m.T), img = new ImageData(canvas.width, canvas.height);
+    for (let i = 0; i < T.length; i++) { const v = 255 - 255 * T[i]; img.data.set([v, v, v, 255], i * 4); }
+    els.err.getContext('2d').putImageData(img, 0, 0);
+  }
   if (m.type === 'progress') {
     showSVG(m.svg);
     const n = m.model.strokes.length;
@@ -214,11 +305,12 @@ function onWorkerMessage(e) {
     lastSVG = m.svg;
     els.download.disabled = false;
     els.err.getContext('2d').putImageData(new ImageData(new Uint8ClampedArray(m.errorMap), canvas.width, canvas.height), 0, 0);
+    const regions = m.regions ? `\n${m.regions} color regions, ${m.borders} borders` : '';
     const widths = m.model.classW.length ? `\nWidths: ${m.model.classW.map((w) => w.toFixed(1)).join(', ')}` : '';
     const what = current.kind === 'refit' ? 'Re-fitted' : current.kind === 'import' ? 'Imported' : 'Done';
     setStatus(`${what} in ${((performance.now() - current.t0) / 1000).toFixed(1)} s` +
       (current.note ? `\n${current.note}` : '') +
-      `\n${m.strokes} curves, ${m.nodes} points\nMatch (IoU): ${(m.iou * 100).toFixed(1)}%${widths}`);
+      `${regions}\n${m.strokes} curves, ${m.nodes} points\nMatch (IoU): ${(m.iou * 100).toFixed(1)}%${widths}`);
     if (refitPending) requestRefit();
   }
   if (m.type === 'error') {
@@ -260,6 +352,33 @@ window.addEventListener('paste', (e) => {
   if (item) loadImageFile(item.getAsFile(), 'Pasted image').catch(fail);
 });
 els.sample.addEventListener('click', makeSample);
+function updateImageType() {
+  els.colorOpts.classList.toggle('hidden', els.imageType.value !== 'color');
+  if (els.imageType.value === 'color') checkModel();
+}
+function scheduleRerun() {
+  clearTimeout(rerunTimer);
+  rerunTimer = setTimeout(() => { if (source) run(); }, 250);
+}
+els.imageType.addEventListener('change', () => {
+  updateImageType();
+  // A raster may need to go through the local model now, so start over from the file.
+  if (lastFile && source?.name === lastFile.name) loadImageFile(lastFile.blob, lastFile.name).catch(fail);
+  else scheduleRerun();
+});
+els.merge.addEventListener('input', () => { els.mergeOut.textContent = els.merge.value; scheduleRerun(); });
+els.bwMin.addEventListener('change', scheduleRerun);
+els.bwMax.addEventListener('change', scheduleRerun);
+els.serverUrl.addEventListener('change', checkModel);
+els.downloadColor.addEventListener('click', () => {
+  const text = colorSVG || source?.svgText;
+  if (!text) return;
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob([text], { type: 'image/svg+xml' }));
+  a.download = (source?.name || 'drawing').replace(/\.[^.]+$/, '') + '-color.svg';
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+});
 els.run.addEventListener('click', run);
 els.download.addEventListener('click', download);
 els.widthMode.addEventListener('change', () => { updateWidthInputs(); scheduleRefit(); });
@@ -273,3 +392,5 @@ function fail(err) { setStatus('Could not read that image. ' + (err?.message || 
 
 updateWidthInputs();
 updateLambda();
+updateImageType();
+els.mergeOut.textContent = els.merge.value;

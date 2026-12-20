@@ -1,6 +1,7 @@
 // Runs the fitting pipeline off the main thread. Keeps the current fit so that changing
 // simplicity or line widths re-fits from a warm start instead of starting over.
 import { prepareTarget } from './raster.js';
+import { colorTarget } from './regions.js';
 import { fitDrawing, refit, importModel } from './fitter.js';
 import { toSVG } from './svg.js';
 
@@ -18,7 +19,7 @@ function done(id, result, t0) {
   if (state.cache.length > 24) state.cache.shift();
   post(id, 'done', {
     svg: toSVG(result.model, W, H, { outW, outH }), model: result.model, iou: result.iou, loss: result.loss,
-    strokes: result.strokes, nodes: result.nodes, ms: performance.now() - t0, errorMap: result.errorMap.buffer,
+    strokes: result.strokes, nodes: result.nodes, ms: performance.now() - t0, errorMap: result.errorMap.buffer, ...state.info,
   }, [result.errorMap.buffer]);
 }
 
@@ -43,8 +44,17 @@ self.onmessage = (e) => {
   try {
     const t0 = performance.now();
     if (m.type === 'fit' || m.type === 'import') {
-      const target = prepareTarget(new Uint8ClampedArray(m.data), m.width, m.height, m.opts);
-      state = { W: m.width, H: m.height, outW: m.outW, outH: m.outH, cache: [] };
+      const pixels = new Uint8ClampedArray(m.data);
+      let target, info = {};
+      if (m.opts.imageType === 'color') {
+        post(id, 'stage', { msg: 'Finding color regions…' });
+        target = colorTarget(pixels, m.width, m.height, m.opts.color);
+        info = { regions: target.regions, borders: target.borders };
+        post(id, 'target', { ...info, T: target.T.buffer.slice(0) });
+      } else {
+        target = prepareTarget(pixels, m.width, m.height, m.opts);
+      }
+      state = { W: m.width, H: m.height, outW: m.outW, outH: m.outH, cache: [], info };
       if (m.type === 'fit') {
         post(id, 'stage', { msg: 'Tracing first guess…' });
         done(id, fitDrawing(target, m.width, m.height, m.opts, progress(id)), t0);

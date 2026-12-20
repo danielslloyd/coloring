@@ -21,6 +21,29 @@
       <button id="sample" type="button" class="secondary">Try a sample drawing</button>
 
       <fieldset>
+        <legend>Image type</legend>
+        <select id="imageType">
+          <option value="line">Line drawing</option>
+          <option value="color">Color image (lines on the color borders)</option>
+        </select>
+        <div id="colorOpts" class="hidden col">
+          <label class="col">Merge similar colors <output id="mergeOut"></output>
+            <input type="range" id="merge" min="0" max="30" step="0.5" value="8"></label>
+          <div class="row">Border width
+            <input type="number" id="bwMin" min="0.5" step="0.5" placeholder="thin">
+            <input type="number" id="bwMax" min="0.5" step="0.5" placeholder="bold">
+          </div>
+          <small>Borders get bolder with stronger color contrast and bigger shapes.</small>
+          <div class="model">
+            <div id="modelStatus" class="modelStatus">Local model: checking…</div>
+            <label>Server <input type="text" id="serverUrl" value="http://127.0.0.1:8790"></label>
+            <label>Temperature <input type="number" id="temp" min="0" max="1.5" step="0.1" value="0"></label>
+            <small>Photos and other non-flat images go through Unlimited-SVG on your own GPU first. <a href="https://github.com/danielslloyd/coloring/tree/master/svglines/server" target="_blank" rel="noopener">Setup</a></small>
+          </div>
+        </div>
+      </fieldset>
+
+      <fieldset>
         <legend>Line widths</legend>
         <select id="widthMode">
           <option value="free">Free (each stroke fits its own width)</option>
@@ -57,6 +80,7 @@
 
       <button id="run" type="button" disabled>Fit from scratch</button>
       <button id="download" type="button" class="secondary" disabled>Download SVG</button>
+      <button id="downloadColor" type="button" class="secondary hidden">Download color SVG</button>
       <div id="status" class="status">Load an image to start.</div>
     </aside>
 
