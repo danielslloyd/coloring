@@ -1,6 +1,6 @@
 # SVGlines
 
-Turns a raster line drawing (PNG, JPEG, WebP, GIF, BMP, or an SVG, which is rasterized for now) into clean SVG strokes. Everything runs in the browser, and there is no build step: open `index.html` from any static server.
+Turns a line drawing (PNG, JPEG, WebP, GIF, BMP or SVG) into clean SVG strokes. Everything runs in the browser, and there is no build step: open `index.html` from any static server.
 
 ## How the fitter works
 
@@ -15,6 +15,21 @@ Turns a raster line drawing (PNG, JPEG, WebP, GIF, BMP, or an SVG, which is rast
    - **close gaps**: dangling ends within about one line width of a point snap to it, so touching lines stay connected for coloring later
 5. **Line widths.** In "Free" mode each curve fits its own width. "One" and "Two" modes fit one or two shared widths. Leave the boxes blank to let the loss choose them, or type exact widths.
 
+## Simplicity slider
+
+The fit stays loaded in the worker. Dragging **Simplicity**, or changing the line-width settings, re-fits from the closest result computed so far, at full sharpness. That usually takes well under a second, instead of starting over. Raising simplicity lets merges and prunes through, and lowering it lets splits and added curves back in. Each result is cached by its simplicity value, so going back and forth stays fast and consistent. **Fit from scratch** starts over from the source image.
+
+## SVG import
+
+When an SVG has stroked geometry, it's read straight into the model with no tracing:
+
+- `path` (every command, including arcs and the shorthand forms), `line`, `polyline`, `polygon`, `rect` (rounded too), `circle` and `ellipse`
+- transforms, the viewBox, CSS classes and inherited styles, all resolved by the browser
+- stroke widths, scaled by the transform
+- end points within half a pixel become shared nodes, so touching lines stay connected
+
+The rasterized SVG becomes the target the loss is measured against, so the Simplicity slider and line-width modes work on imported drawings the same way. Filled shapes with no stroke can't become center lines directly. They're skipped when the SVG also has strokes; otherwise the whole SVG is traced as an image.
+
 ## Files
 
 - `index.html`, `style.css`, `js/main.js`: the test page, with the original, the fit, an error map and an SVG download
@@ -23,11 +38,12 @@ Turns a raster line drawing (PNG, JPEG, WebP, GIF, BMP, or an SVG, which is rast
 - `js/skeleton.js`: Zhang–Suen thinning and skeleton-to-graph tracing
 - `js/bezier.js`: cubic helpers and Schneider-style curve fitting
 - `js/fitter.js`: the model, soft renderer, gradients, optimizer and structural edits
+- `js/svgimport.js`: SVG import (path parsing, arcs to cubics, shapes, transforms)
 - `js/svg.js`: SVG export, which joins curves into longer paths where they continue smoothly
 
 ## Roadmap
 
-1. Model and raster-to-SVG fitter (this step)
-2. Global complexity slider that re-fits live, plus native SVG import into the same model
+1. Model and raster-to-SVG fitter (done)
+2. Global complexity slider that re-fits live, plus native SVG import into the same model (done)
 3. Brush editor: draw or move lines, close off cells, simplify or add detail locally
 4. Export as fill regions plus outlines for the coloring app (see `../svg-structure.md`)

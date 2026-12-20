@@ -1,24 +1,67 @@
-// Runs the fitting pipeline off the main thread.
+// Runs the fitting pipeline off the main thread. Keeps the current fit so that changing
+// simplicity or line widths re-fits from a warm start instead of starting over.
 import { prepareTarget } from './raster.js';
-import { fitDrawing } from './fitter.js';
+import { fitDrawing, refit, importModel } from './fitter.js';
 import { toSVG } from './svg.js';
 
+let state = null; // { fitter, W, H, outW, outH, cache: [{lambda, mode, model}] }
+
+function post(id, type, extra, transfer) {
+  self.postMessage({ id, type, ...extra }, transfer || []);
+}
+
+function done(id, result, t0) {
+  const { W, H, outW, outH } = state;
+  const lambda = result.fitter.opts.lambda, mode = result.fitter.opts.widthMode;
+  state.fitter = result.fitter;
+  state.cache.push({ lambda, mode, model: result.model });
+  if (state.cache.length > 24) state.cache.shift();
+  post(id, 'done', {
+    svg: toSVG(result.model, W, H, { outW, outH }), model: result.model, iou: result.iou, loss: result.loss,
+    strokes: result.strokes, nodes: result.nodes, ms: performance.now() - t0, errorMap: result.errorMap.buffer,
+  }, [result.errorMap.buffer]);
+}
+
+function progress(id) {
+  const { W, H, outW, outH } = state;
+  return (p) => post(id, 'progress', { ...p, svg: toSVG(p.model, W, H, { outW, outH }) });
+}
+
+/** Cached model closest to the requested simplicity (on a log scale), preferring the same width mode. */
+function nearest(lambda, mode) {
+  let best = null, bestD = Infinity;
+  for (const c of state.cache) {
+    const d = Math.abs(Math.log(c.lambda) - Math.log(lambda)) + (c.mode === mode ? 0 : 0.5);
+    if (d < bestD) { bestD = d; best = c; }
+  }
+  return best;
+}
+
 self.onmessage = (e) => {
-  const { id, width: W, height: H, data, opts, outW, outH } = e.data;
+  const m = e.data;
+  const { id } = m;
   try {
     const t0 = performance.now();
-    const target = prepareTarget(new Uint8ClampedArray(data), W, H, opts);
-    self.postMessage({ id, type: 'stage', msg: 'Tracing first guess…' });
-    const result = fitDrawing(target, W, H, opts, (p) => {
-      self.postMessage({ id, type: 'progress', ...p, svg: toSVG(p.model, W, H, { outW, outH }) });
-    });
-    const svg = toSVG(result.model, W, H, { outW, outH });
-    self.postMessage({
-      id, type: 'done', svg, model: result.model, iou: result.iou, loss: result.loss,
-      strokes: result.strokes, nodes: result.nodes, ms: performance.now() - t0,
-      errorMap: result.errorMap.buffer,
-    }, [result.errorMap.buffer]);
+    if (m.type === 'fit' || m.type === 'import') {
+      const target = prepareTarget(new Uint8ClampedArray(m.data), m.width, m.height, m.opts);
+      state = { W: m.width, H: m.height, outW: m.outW, outH: m.outH, cache: [] };
+      if (m.type === 'fit') {
+        post(id, 'stage', { msg: 'Tracing first guess…' });
+        done(id, fitDrawing(target, m.width, m.height, m.opts, progress(id)), t0);
+      } else {
+        const r = importModel(target, m.width, m.height, m.opts, m.model);
+        // Remember the exact import as the most detailed version.
+        state.cache.push({ lambda: 1e-3, mode: m.opts.widthMode, model: r.model });
+        done(id, r, t0);
+      }
+    } else if (m.type === 'refit') {
+      if (!state) throw new Error('Nothing to re-fit yet.');
+      const f = state.fitter;
+      Object.assign(f.opts, m.opts);
+      const from = nearest(f.opts.lambda, f.opts.widthMode);
+      done(id, refit(f, from.model, progress(id)), t0);
+    }
   } catch (err) {
-    self.postMessage({ id, type: 'error', msg: String(err && err.stack || err) });
+    post(id, 'error', { msg: String((err && err.stack) || err) });
   }
 };
