@@ -4,7 +4,7 @@ This server turns color images into color SVGs with [baidu/Unlimited-SVG](https:
 
 ## Setup (Windows, NVIDIA GPU)
 
-1. Install Python 3.12.
+1. Install 64-bit Python 3.11 or 3.12.
 2. In this folder, run:
    ```
    python -m venv .venv
@@ -12,7 +12,7 @@ This server turns color images into color SVGs with [baidu/Unlimited-SVG](https:
    pip install torch torchvision --index-url https://download.pytorch.org/whl/cu128
    pip install -r requirements.txt
    ```
-3. Start it with `python server.py`. The first run downloads the model (about 6 GB in BF16). The server is ready when it prints "Model ready."
+3. Start it with `python server.py`. The first run downloads the model (about 6 GB in BF16). The server is ready when it prints "Model ready" (about 10 s after the download).
 4. Open SVGlines, set **Image type** to **Color image**, and drop in a picture.
 
 The server listens only on `127.0.0.1:8790`, and only accepts browser requests from danielslloyd.github.io, lloyd.studio and localhost pages.
@@ -20,5 +20,6 @@ The server listens only on `127.0.0.1:8790`, and only accepts browser requests f
 ## Notes
 
 - RTX 50-series cards need the CUDA 12.8 (`cu128`) PyTorch wheels. The upstream project pins older PyTorch, which doesn't support these cards.
-- Each image takes about 5 to 60 s depending on detail, and complex images produce more than 10k tokens. For photos, a temperature of 0.5 to 0.8 avoids repetition loops.
+- Generation runs at roughly 35 to 40 tokens a second with plain Transformers (the model only supports eager attention). Measured on an RTX 5070 Ti 16 GB: a flat-color illustration 9 s, a simple logo 5 s, a detailed painting 9 to 10 minutes (about 650 shapes, 55 KB of SVG). For photos, a temperature of 0.5 to 0.8 avoids repetition loops.
+- The model takes about 6.7 GB of VRAM when idle and up to about 14 GB during a long image; the server frees the extra after each image.
 - On Linux you can also use the upstream vLLM setup, but this server uses plain Transformers.
