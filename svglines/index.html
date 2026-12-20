@@ -1,0 +1,81 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>SVGlines: line drawing to SVG</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header>
+    <h1>SVGlines</h1>
+    <p class="sub">Turn a raster line drawing into clean SVG strokes. Fitting runs entirely in your browser.</p>
+  </header>
+
+  <main>
+    <aside class="controls">
+      <label class="drop" id="drop">
+        <input type="file" id="file" accept="image/*,.svg">
+        <span>Drop an image here, paste one, or click to choose</span>
+      </label>
+      <button id="sample" type="button" class="secondary">Try a sample drawing</button>
+
+      <fieldset>
+        <legend>Line widths</legend>
+        <select id="widthMode">
+          <option value="free">Free (each stroke fits its own width)</option>
+          <option value="one">One consistent width</option>
+          <option value="two">Two consistent widths</option>
+        </select>
+        <div id="widthInputs" class="row hidden">
+          <input type="number" id="w1" min="0.5" step="0.5" placeholder="auto">
+          <input type="number" id="w2" min="0.5" step="0.5" placeholder="auto">
+          <small>Leave blank to let the fitter choose.</small>
+        </div>
+      </fieldset>
+
+      <fieldset>
+        <legend>Simplicity <output id="lambdaOut"></output></legend>
+        <input type="range" id="lambda" min="0" max="100" value="45">
+        <small>Higher means fewer, smoother curves. Each extra curve has to pay for itself in accuracy.</small>
+      </fieldset>
+
+      <fieldset>
+        <legend>Effort</legend>
+        <select id="effort">
+          <option value="quick">Quick</option>
+          <option value="normal" selected>Normal</option>
+          <option value="thorough">Thorough</option>
+        </select>
+      </fieldset>
+
+      <fieldset>
+        <legend>Input</legend>
+        <label>Working size <input type="number" id="maxDim" value="800" min="200" max="2000" step="100"> px</label>
+        <label><input type="checkbox" id="invert"> Light lines on dark background</label>
+      </fieldset>
+
+      <button id="run" type="button" disabled>Fit</button>
+      <button id="download" type="button" class="secondary" disabled>Download SVG</button>
+      <div id="status" class="status">Load an image to start.</div>
+    </aside>
+
+    <section class="views">
+      <figure>
+        <figcaption>Original</figcaption>
+        <div class="frame"><canvas id="orig"></canvas></div>
+      </figure>
+      <figure>
+        <figcaption>Fit <label class="inline"><input type="checkbox" id="ghost"> show original under it</label></figcaption>
+        <div class="frame" id="fitFrame"><canvas id="ghostCanvas" class="hidden"></canvas><div id="fit"></div></div>
+      </figure>
+      <figure>
+        <figcaption>Error <span class="legend"><i class="miss"></i>missed <i class="extra"></i>extra</span></figcaption>
+        <div class="frame"><canvas id="err"></canvas></div>
+      </figure>
+    </section>
+  </main>
+
+  <script type="module" src="js/main.js"></script>
+</body>
+</html>
