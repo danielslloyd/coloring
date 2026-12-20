@@ -5,6 +5,9 @@ The SVGlines page (online or local) calls it at http://127.0.0.1:8790 when it is
 
     python server.py                 # loads the model, then serves on 127.0.0.1:8790
     python server.py --port 9000     # another port (set the same one in the page)
+    python server.py --vllm http://127.0.0.1:10000
+                                     # use a vLLM server (e.g. in WSL, see README) instead of
+                                     # loading the model here; several times faster
 
 Endpoints
     GET  /health  -> {"ok": true, "ready": bool, "model": "..."}
@@ -20,6 +23,8 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.error
+import urllib.request
 import xml.etree.ElementTree as ET
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -34,7 +39,8 @@ ALLOWED_ORIGINS = re.compile(
     r"^(https://danielslloyd\.github\.io|https://lloyd\.studio|http://(localhost|127\.0\.0\.1)(:\d+)?)$"
 )
 
-state = {"model": None, "tokenizer": None, "error": None}
+state = {"model": None, "tokenizer": None, "error": None, "vllm": None}
+VLLM_MODEL = "Unlimited-SVG"  # vLLM's --served-model-name
 gpu_lock = threading.Lock()
 
 
@@ -129,6 +135,45 @@ def generate(padded, temperature):
     return m.group(0)
 
 
+def vllm_status():
+    """(ready, error) for the vLLM backend."""
+    try:
+        with urllib.request.urlopen(state["vllm"] + "/v1/models", timeout=1) as r:
+            names = [m["id"] for m in json.loads(r.read()).get("data", [])]
+        if VLLM_MODEL in names:
+            return True, None
+        return False, f"vLLM at {state['vllm']} serves {names}, not {VLLM_MODEL}"
+    except Exception:
+        return False, f"vLLM isn't answering at {state['vllm']} (still starting, or not running)"
+
+
+def generate_vllm(padded, temperature):
+    """Same request as the official infer_vllm.py, over vLLM's OpenAI-compatible API."""
+    buf = io.BytesIO()
+    padded.save(buf, format="PNG")
+    url = "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
+    body = json.dumps({
+        "model": VLLM_MODEL,
+        "messages": [{"role": "user", "content": [
+            {"type": "image_url", "image_url": {"url": url}},
+            {"type": "text", "text": "<image> SVG:"},
+        ]}],
+        "temperature": float(temperature or 0), "top_p": 1, "top_k": 0,
+        "repetition_penalty": 1, "max_tokens": 30000,
+    }).encode()
+    req = urllib.request.Request(state["vllm"] + "/v1/chat/completions", body,
+                                 {"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=3600) as r:
+            raw = json.loads(r.read())["choices"][0]["message"]["content"]
+    except urllib.error.HTTPError as e:
+        raise RuntimeError(f"vLLM said {e.code}: {e.read()[:300].decode(errors='replace')}")
+    m = re.search(r"<svg\b.*?</svg>", raw or "", re.DOTALL)
+    if not m:
+        raise ValueError("The model did not finish an SVG (try again, or a temperature of 0.5 for photos).")
+    return m.group(0)
+
+
 def crop_to_content(svg_text, box, size):
     """The model draws the padded 2048x2048 canvas; crop its viewBox back to the real image."""
     ET.register_namespace("", "http://www.w3.org/2000/svg")
@@ -175,14 +220,23 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         if self.path.rstrip("/") == "/health":
+            if state["vllm"]:
+                ready, error = vllm_status()
+                return self.reply(200, {"ok": True, "ready": ready, "error": error,
+                                        "model": MODEL_ID, "backend": "vllm"})
             return self.reply(200, {"ok": True, "ready": state["model"] is not None,
-                                    "error": state["error"], "model": MODEL_ID})
+                                    "error": state["error"], "model": MODEL_ID,
+                                    "backend": "transformers"})
         self.reply(404, {"error": "not found"})
 
     def do_POST(self):
         if self.path.rstrip("/") != "/svg":
             return self.reply(404, {"error": "not found"})
-        if state["model"] is None:
+        if state["vllm"]:
+            ready, error = vllm_status()
+            if not ready:
+                return self.reply(503, {"error": error})
+        elif state["model"] is None:
             return self.reply(503, {"error": state["error"] or "Model is still loading."})
         try:
             req = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))))
@@ -191,7 +245,8 @@ class Handler(BaseHTTPRequestHandler):
             padded, box, size = prepare(image)
             t0 = time.time()
             with gpu_lock:  # one image at a time on the GPU
-                svg = generate(padded, req.get("temperature", 0))
+                gen = generate_vllm if state["vllm"] else generate
+                svg = gen(padded, req.get("temperature", 0))
             svg = crop_to_content(svg, box, size)
             print(f"SVG for a {size[0]}x{size[1]} image in {time.time() - t0:.1f} s ({len(svg) // 1024} KB)", flush=True)
             self.reply(200, {"svg": svg, "seconds": round(time.time() - t0, 1)})
@@ -205,8 +260,14 @@ class Handler(BaseHTTPRequestHandler):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--port", type=int, default=8790)
+    ap.add_argument("--vllm", metavar="URL",
+                    help="use a running vLLM server at URL instead of loading the model here")
     args = ap.parse_args()
-    threading.Thread(target=load_model, daemon=True).start()
+    if args.vllm:
+        state["vllm"] = args.vllm.rstrip("/")
+        print(f"Using vLLM at {state['vllm']}", flush=True)
+    else:
+        threading.Thread(target=load_model, daemon=True).start()
     server = ThreadingHTTPServer(("127.0.0.1", args.port), Handler)
     print(f"SVGlines model server on http://127.0.0.1:{args.port}", flush=True)
     server.serve_forever()
