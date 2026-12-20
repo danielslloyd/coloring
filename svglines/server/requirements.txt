@@ -1,0 +1,13 @@
+# Install PyTorch first with CUDA 12.8 wheels (needed for RTX 50-series):
+#   pip install torch torchvision --index-url https://download.pytorch.org/whl/cu128
+# Versions below follow baidu/Unlimited-SVG's Transformers setup; transformers is pinned
+# because the model's remote code targets 4.46.x.
+transformers==4.46.3
+tokenizers==0.20.3
+safetensors
+accelerate
+einops
+addict
+easydict
+pillow
+huggingface_hub

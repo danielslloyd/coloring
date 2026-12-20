@@ -30,6 +30,15 @@ When an SVG has stroked geometry, it's read straight into the model with no trac
 
 The rasterized SVG becomes the target the loss is measured against, so the Simplicity slider and line-width modes work on imported drawings the same way. Filled shapes with no stroke can't become center lines directly. They're skipped when the SVG also has strokes; otherwise the whole SVG is traced as an image.
 
+## Color images
+
+Set **Image type** to **Color image** to draw lines on the borders between colors:
+
+1. **Color SVG.** A photo or other raster goes through [Unlimited-SVG](https://huggingface.co/baidu/Unlimited-SVG) on your own GPU, using the small local server in `server/` (see its README). The page checks `http://127.0.0.1:8790` and works the same online or locally. If the server isn't running, the image's own colors are used directly, which works well for flat-color art. A color SVG you drop in is used as-is. **Download color SVG** saves the intermediate.
+2. **Regions** (`js/regions.js`). Each pixel is labeled with a palette color in OKLab. Tiny slivers fold into their neighbors, and neighboring regions closer than **Merge similar colors** become one.
+3. **Border widths.** Each border is drawn with a width that grows with the color contrast between its two regions, times the size of the smaller region. So big, high-contrast outlines come out bold and small, subtle details thin. The range defaults to 1.5–6 px at 800 px and can be set by hand.
+4. That border drawing is fitted exactly like a line drawing, so Simplicity, the width modes and the error map all apply.
+
 ## Files
 
 - `index.html`, `style.css`, `js/main.js`: the test page, with the original, the fit, an error map and an SVG download
@@ -38,6 +47,8 @@ The rasterized SVG becomes the target the loss is measured against, so the Simpl
 - `js/skeleton.js`: Zhang–Suen thinning and skeleton-to-graph tracing
 - `js/bezier.js`: cubic helpers and Schneider-style curve fitting
 - `js/fitter.js`: the model, soft renderer, gradients, optimizer and structural edits
+- `js/regions.js`: color regions, merging, and the border drawing with contrast × size widths
+- `server/`: optional local Unlimited-SVG server (Python, NVIDIA GPU)
 - `js/svgimport.js`: SVG import (path parsing, arcs to cubics, shapes, transforms)
 - `js/svg.js`: SVG export, which joins curves into longer paths where they continue smoothly
 
