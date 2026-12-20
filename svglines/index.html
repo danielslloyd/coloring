@@ -16,7 +16,7 @@
     <aside class="controls">
       <label class="drop" id="drop">
         <input type="file" id="file" accept="image/*,.svg">
-        <span>Drop an image here, paste one, or click to choose</span>
+        <span>Drop an image here, paste one, or click to choose.<br><small>SVGs with stroked lines are imported directly.</small></span>
       </label>
       <button id="sample" type="button" class="secondary">Try a sample drawing</button>
 
@@ -37,7 +37,7 @@
       <fieldset>
         <legend>Simplicity <output id="lambdaOut"></output></legend>
         <input type="range" id="lambda" min="0" max="100" value="45">
-        <small>Higher means fewer, smoother curves. Each extra curve has to pay for itself in accuracy.</small>
+        <small>Higher means fewer, smoother curves: each extra curve has to pay for itself in accuracy. Drag to re-fit live.</small>
       </fieldset>
 
       <fieldset>
@@ -55,7 +55,7 @@
         <label><input type="checkbox" id="invert"> Light lines on dark background</label>
       </fieldset>
 
-      <button id="run" type="button" disabled>Fit</button>
+      <button id="run" type="button" disabled>Fit from scratch</button>
       <button id="download" type="button" class="secondary" disabled>Download SVG</button>
       <div id="status" class="status">Load an image to start.</div>
     </aside>

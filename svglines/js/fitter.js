@@ -12,6 +12,7 @@ import { thin, traceSkeleton } from './skeleton.js';
 
 const sigmoid = (x) => 1 / (1 + Math.exp(-x));
 const BINS = 8;
+const S_LO = 0.28; // final edge softness (about one pixel of antialiasing)
 
 function makeBuf(n) {
   return {
@@ -740,6 +741,24 @@ export class Fitter {
     return { iou: uni > 0 ? inter / uni : 1, loss, errorMap: img };
   }
 
+  /** Replace the model with a snapshot (from snapshot() or an SVG import). */
+  restore(snap) {
+    this.nodes = [];
+    this.strokes = [];
+    for (const [x, y] of snap.nodes) this.addNode(x, y);
+    for (const st of snap.strokes) {
+      const A = snap.nodes[st.a], Bn = snap.nodes[st.b];
+      this.addStroke(st.a, st.b, [A[0], A[1], st.c[0], st.c[1], st.c[2], st.c[3], Bn[0], Bn[1]], st.w, st.cls || 0);
+    }
+    this.classW = [];
+    if (this.opts.widthMode !== 'free') {
+      if (snap.widthMode === this.opts.widthMode && snap.classW?.length && !this.opts.widths) this.classW = snap.classW.slice();
+      else this.initWidthClasses();
+    }
+    this.classM = this.classV = null; this.classN = 0;
+    this.lastErr = null;
+  }
+
   /** Plain serializable snapshot of the model. */
   snapshot() {
     return {
@@ -772,7 +791,7 @@ export function fitDrawing(target, W, H, opts = {}, onProgress = () => {}) {
   const [rounds, iters, polish] = effort;
   const f = new Fitter(target, W, H, opts);
   f.initialize();
-  const sHi = 1.2, sLo = 0.28;
+  const sHi = 1.2, sLo = S_LO;
   f.renderAll(sHi);
   onProgress({ stage: 'init', round: 0, rounds, model: f.snapshot() });
   for (let r = 0; r < rounds; r++) {
@@ -794,6 +813,43 @@ export function fitDrawing(target, W, H, opts = {}, onProgress = () => {}) {
   f.merge(sLo);
   f.prune(sLo);
   optimize(f, sLo, 30, 0.05);
-  const ev = f.evaluate(sLo);
-  return { model: f.snapshot(), ...ev, strokes: f.strokes.length, nodes: f.nodes.length };
+  return finish(f);
+}
+
+function finish(f) {
+  const ev = f.evaluate(S_LO);
+  return { fitter: f, model: f.snapshot(), ...ev, strokes: f.strokes.length, nodes: f.nodes.length };
+}
+
+/**
+ * Re-fit an existing model at the fitter's current settings (simplicity, width mode),
+ * starting from `snap`. Works at full sharpness, so it is much faster than a fresh fit.
+ * Rounds repeat until the structure stops changing.
+ */
+export function refit(f, snap, onProgress = () => {}, maxRounds = 6) {
+  f.restore(snap);
+  const s = S_LO;
+  optimize(f, s, 30, 0.1);
+  for (let r = 0; r < maxRounds; r++) {
+    const ops = { added: f.addMissing(s), split: f.splitBad(s) };
+    optimize(f, s, 25, 0.15);
+    ops.merged = f.merge(s);
+    ops.pruned = f.prune(s);
+    ops.reclassed = f.reassignClasses(s);
+    f.mergeCloseNodes(1.0);
+    ops.joined = f.closeGaps();
+    optimize(f, s, 25, 0.1);
+    onProgress({ stage: 'round', round: r + 1, rounds: maxRounds, strokes: f.strokes.length, ops, model: f.snapshot() });
+    if (!ops.added && !ops.split && !ops.merged && !ops.pruned && !ops.reclassed) break;
+  }
+  optimize(f, s, 40, 0.05);
+  return finish(f);
+}
+
+/** Wrap an imported model so it can be shown, evaluated and re-fitted like a fitted one. */
+export function importModel(target, W, H, opts, snap) {
+  const f = new Fitter(target, W, H, opts);
+  f.restore(snap);
+  f.mergeCloseNodes(0.5);
+  return finish(f);
 }

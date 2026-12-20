@@ -1,4 +1,5 @@
 // UI for the raster-to-SVG fitter.
+import { importSVG, svgSize, withSize } from './svgimport.js';
 
 const $ = (id) => document.getElementById(id);
 const els = {
@@ -8,10 +9,14 @@ const els = {
   lambda: $('lambda'), lambdaOut: $('lambdaOut'), effort: $('effort'), maxDim: $('maxDim'), invert: $('invert'),
 };
 
-let source = null;   // { canvas, name, outW, outH }
+let source = null;   // { canvas, name, outW, outH, drawable, w, h, svgText }
 let lastSVG = null;
 let jobId = 0;
 let worker = null;
+let busy = false;        // worker is running a job
+let hasFit = false;      // worker holds a fit that can be re-fitted
+let refitPending = false;
+let refitTimer = 0;
 
 const lambdaValue = () => 0.5 * Math.pow(10, Number(els.lambda.value) / 40);
 
@@ -27,21 +32,30 @@ function updateLambda() { els.lambdaOut.textContent = lambdaValue().toFixed(1); 
 
 /** Draw any browser-decodable image (PNG, JPEG, WebP, GIF, BMP, AVIF, SVG...) to a working canvas. */
 async function loadImageFile(blob, name) {
+  const isSVG = blob.type === 'image/svg+xml' || /\.svg$/i.test(name || '');
+  let svgText = null, size = null;
+  if (isSVG) {
+    svgText = await blob.text();
+    size = svgSize(svgText);
+    if (!size) throw new Error('That SVG could not be parsed.');
+    blob = new Blob([withSize(svgText, size.w, size.h)], { type: 'image/svg+xml' });
+  }
   const url = URL.createObjectURL(blob);
   try {
     const img = new Image();
     img.src = url;
     await img.decode();
-    let w = img.naturalWidth || 1024, h = img.naturalHeight || 1024;
-    setSource(img, w, h, name);
+    const w = size ? size.w : img.naturalWidth || 1024, h = size ? size.h : img.naturalHeight || 1024;
+    setSource(img, w, h, name, svgText);
   } finally {
     URL.revokeObjectURL(url);
   }
 }
 
-function setSource(drawable, w, h, name) {
+function setSource(drawable, w, h, name, svgText = null) {
   const maxDim = Math.max(100, Number(els.maxDim.value) || 800);
-  const scale = Math.min(1, maxDim / Math.max(w, h));
+  // Vector input can be drawn at any size, so SVGs are scaled up to the working size too.
+  const scale = svgText ? maxDim / Math.max(w, h) : Math.min(1, maxDim / Math.max(w, h));
   const cw = Math.max(1, Math.round(w * scale)), ch = Math.max(1, Math.round(h * scale));
   const canvas = document.createElement('canvas');
   canvas.width = cw; canvas.height = ch;
@@ -49,7 +63,7 @@ function setSource(drawable, w, h, name) {
   ctx.fillStyle = '#fff';
   ctx.fillRect(0, 0, cw, ch);
   ctx.drawImage(drawable, 0, 0, cw, ch);
-  source = { canvas, name, outW: w, outH: h, drawable, w, h };
+  source = { canvas, name, outW: w, outH: h, drawable, w, h, svgText };
   for (const c of [els.orig, els.ghostCanvas]) {
     c.width = cw; c.height = ch;
     c.getContext('2d').drawImage(canvas, 0, 0);
@@ -59,7 +73,7 @@ function setSource(drawable, w, h, name) {
   els.fit.innerHTML = '';
   els.run.disabled = false;
   els.download.disabled = true;
-  setStatus(`${name}: ${w}×${h}${scale < 1 ? `, working at ${cw}×${ch}` : ''}`);
+  setStatus(`${name}: ${Math.round(w)}×${Math.round(h)}${scale < 1 ? `, working at ${cw}×${ch}` : ''}`);
   run();
 }
 
@@ -122,46 +136,96 @@ function options() {
   };
 }
 
-function run() {
-  if (!source) return;
+function freshWorker() {
   if (worker) worker.terminate();
   worker = new Worker(new URL('./worker.js', import.meta.url), { type: 'module' });
-  const id = ++jobId;
+  worker.onmessage = onWorkerMessage;
+  hasFit = false;
+}
+
+/** Start over from the source: exact import for stroked SVGs, otherwise trace and fit the raster. */
+function run() {
+  if (!source) return;
+  freshWorker();
   const { canvas } = source;
   const img = canvas.getContext('2d').getImageData(0, 0, canvas.width, canvas.height);
-  const t0 = performance.now();
-  els.download.disabled = true;
-  setStatus('Fitting…');
-  worker.onmessage = (e) => {
-    const m = e.data;
-    if (m.id !== id) return;
-    if (m.type === 'stage') setStatus(m.msg);
-    if (m.type === 'progress') {
-      showSVG(m.svg);
-      const n = m.model.strokes.length;
-      setStatus(m.stage === 'init'
-        ? `First guess: ${n} curves. Refining…`
-        : `Round ${m.round} of ${m.rounds}: ${n} curves`);
-    }
-    if (m.type === 'done') {
-      showSVG(m.svg);
-      lastSVG = m.svg;
-      els.download.disabled = false;
-      const ctx = els.err.getContext('2d');
-      ctx.putImageData(new ImageData(new Uint8ClampedArray(m.errorMap), canvas.width, canvas.height), 0, 0);
-      const widths = m.model.classW.length ? `\nWidths: ${m.model.classW.map((w) => w.toFixed(1)).join(', ')}` : '';
-      setStatus(`Done in ${((performance.now() - t0) / 1000).toFixed(1)} s\n${m.strokes} curves, ${m.nodes} points\nMatch (IoU): ${(m.iou * 100).toFixed(1)}%${widths}`);
-      worker.terminate(); worker = null;
-    }
-    if (m.type === 'error') {
-      setStatus('Something went wrong:\n' + m.msg);
-      console.error(m.msg);
-    }
+  const msg = {
+    id: ++jobId, width: canvas.width, height: canvas.height, data: img.data.buffer,
+    opts: options(), outW: source.outW, outH: source.outH, t0: performance.now(),
   };
-  worker.postMessage({
-    id, width: canvas.width, height: canvas.height, data: img.data.buffer,
-    opts: options(), outW: source.outW, outH: source.outH,
-  }, [img.data.buffer]);
+  let note = '';
+  if (source.svgText) {
+    try {
+      const imp = importSVG(source.svgText, canvas.width, canvas.height);
+      if (imp.stroked) {
+        msg.type = 'import';
+        msg.model = imp.model;
+        note = `Imported ${imp.stroked} curves from the SVG` + (imp.filled ? ` (skipped ${imp.filled} filled shapes)` : '');
+      } else {
+        note = 'This SVG has only filled shapes, so it was traced as an image';
+      }
+    } catch (err) {
+      note = 'Could not read the SVG directly, so it was traced as an image';
+      console.warn(err);
+    }
+  }
+  msg.type ??= 'fit';
+  current = { id: msg.id, t0: msg.t0, note, kind: msg.type };
+  busy = true;
+  els.download.disabled = true;
+  setStatus(msg.type === 'import' ? 'Importing…' : 'Fitting…');
+  worker.postMessage(msg, [img.data.buffer]);
+}
+
+let current = null; // { id, t0, note, kind }
+
+/** Re-fit the current result with new settings, starting from the closest earlier result. */
+function requestRefit() {
+  if (!hasFit) return;
+  if (busy) { refitPending = true; return; }
+  refitPending = false;
+  const id = ++jobId;
+  current = { id, t0: performance.now(), note: '', kind: 'refit' };
+  busy = true;
+  setStatus('Re-fitting…');
+  worker.postMessage({ type: 'refit', id, opts: options() });
+}
+
+function scheduleRefit() {
+  clearTimeout(refitTimer);
+  refitTimer = setTimeout(requestRefit, 120);
+}
+
+function onWorkerMessage(e) {
+  const m = e.data;
+  if (!current || m.id !== current.id) return;
+  const { canvas } = source;
+  if (m.type === 'stage') setStatus(m.msg);
+  if (m.type === 'progress') {
+    showSVG(m.svg);
+    const n = m.model.strokes.length;
+    const verb = current.kind === 'refit' ? 'Re-fitting' : 'Round';
+    setStatus(m.stage === 'init' ? `First guess: ${n} curves. Refining…` : `${verb} ${m.round}: ${n} curves`);
+  }
+  if (m.type === 'done') {
+    busy = false;
+    hasFit = true;
+    showSVG(m.svg);
+    lastSVG = m.svg;
+    els.download.disabled = false;
+    els.err.getContext('2d').putImageData(new ImageData(new Uint8ClampedArray(m.errorMap), canvas.width, canvas.height), 0, 0);
+    const widths = m.model.classW.length ? `\nWidths: ${m.model.classW.map((w) => w.toFixed(1)).join(', ')}` : '';
+    const what = current.kind === 'refit' ? 'Re-fitted' : current.kind === 'import' ? 'Imported' : 'Done';
+    setStatus(`${what} in ${((performance.now() - current.t0) / 1000).toFixed(1)} s` +
+      (current.note ? `\n${current.note}` : '') +
+      `\n${m.strokes} curves, ${m.nodes} points\nMatch (IoU): ${(m.iou * 100).toFixed(1)}%${widths}`);
+    if (refitPending) requestRefit();
+  }
+  if (m.type === 'error') {
+    busy = false;
+    setStatus('Something went wrong:\n' + m.msg);
+    console.error(m.msg);
+  }
 }
 
 function showSVG(svg) {
@@ -198,9 +262,11 @@ window.addEventListener('paste', (e) => {
 els.sample.addEventListener('click', makeSample);
 els.run.addEventListener('click', run);
 els.download.addEventListener('click', download);
-els.widthMode.addEventListener('change', updateWidthInputs);
-els.lambda.addEventListener('input', updateLambda);
-els.maxDim.addEventListener('change', () => { if (source) setSource(source.drawable, source.w, source.h, source.name); });
+els.widthMode.addEventListener('change', () => { updateWidthInputs(); scheduleRefit(); });
+els.w1.addEventListener('change', scheduleRefit);
+els.w2.addEventListener('change', scheduleRefit);
+els.lambda.addEventListener('input', () => { updateLambda(); scheduleRefit(); });
+els.maxDim.addEventListener('change', () => { if (source) setSource(source.drawable, source.w, source.h, source.name, source.svgText); });
 els.ghost.addEventListener('change', () => els.ghostCanvas.classList.toggle('hidden', !els.ghost.checked));
 
 function fail(err) { setStatus('Could not read that image. ' + (err?.message || '')); }
