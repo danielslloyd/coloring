@@ -202,8 +202,9 @@ def close_partial(text):
     for m in TAG.finditer(text):
         closing, name, selfclose = m.group(1), m.group(2), m.group(3)
         if closing:
-            if stack and stack[-1] == name:
-                stack.pop()
+            if not stack or stack[-1] != name:
+                break  # a closing tag that doesn't match: keep what came before it
+            stack.pop()
         elif not selfclose:
             stack.append(name)
         keep = m.end()
@@ -212,6 +213,23 @@ def close_partial(text):
     if not stack:
         return None
     return text[:keep] + "".join(f"</{n}>" for n in reversed(stack))
+
+
+def valid_partial(text, tries=200):
+    """close_partial, backing off one element at a time until the result parses."""
+    for _ in range(tries):
+        svg = close_partial(text)
+        if not svg:
+            return None
+        try:
+            ET.fromstring(svg)
+            return svg
+        except ET.ParseError:
+            cut = text.rfind("<", 0, len(text) - 1)
+            if cut <= 0:
+                return None
+            text = text[:cut]
+    return None
 
 
 def generate(padded, temperature, job=None, on_partial=None, every=1.5):
@@ -234,7 +252,7 @@ def generate(padded, temperature, job=None, on_partial=None, every=1.5):
             partial = close_partial(job.text)
             if partial:
                 on_partial(partial)  # raises if the browser went away
-    svg = close_partial(job.text)
+    svg = valid_partial(job.text)
     if not svg:
         raise ValueError("The model did not write an SVG (try again, or a temperature of 0.5 for photos).")
     if "</svg>" not in job.text and not job.stopped:
