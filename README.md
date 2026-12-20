@@ -2,6 +2,10 @@
 
 A collection of web tools for creating and optimizing SVG files for children's coloring apps. Includes an image-to-SVG converter and a path simplification utility.
 
+## SVGlines (new)
+
+`svglines/` is a from-scratch rewrite of the line-drawing converter, using loss-driven Bézier fitting. See [svglines/README.md](svglines/README.md).
+
 ## Quick Start
 
 1. **Convert an Image to SVG**: Open `index.html` in your browser
