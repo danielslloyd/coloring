@@ -1,6 +1,7 @@
 // UI for the raster-to-SVG fitter.
 import { importSVG, svgSize, withSize } from './svgimport.js';
 import { imageMaps, importanceMap, autoSubject, resample, simplify, score } from './analysis.js';
+import { kuwahara, meanShift, bilateral } from './methods.js';
 import { detect } from './detect.js';
 
 const $ = (id) => document.getElementById(id);
@@ -14,7 +15,8 @@ const els = {
   imageType: $('imageType'), colorOpts: $('colorOpts'), merge: $('merge'), mergeOut: $('mergeOut'),
   bwMin: $('bwMin'), bwMax: $('bwMax'), modelStatus: $('modelStatus'), serverUrl: $('serverUrl'), temp: $('temp'),
   downloadColor: $('downloadColor'), stopModel: $('stopModel'),
-  overlay: $('origOverlay'), simplifyOn: $('simplifyOn'), simplifyStrength: $('simplifyStrength'),
+  overlay: $('origOverlay'), simplifyOn: $('simplifyOn'), simplifyMethod: $('simplifyMethod'),
+  clusterMethod: $('clusterMethod'), clusterCount: $('clusterCount'), edgeMethod: $('edgeMethod'), simplifyStrength: $('simplifyStrength'),
   detectOn: $('detectOn'), showImportance: $('showImportance'), rerunModel: $('rerunModel'),
 };
 
@@ -205,15 +207,36 @@ async function analyze(img, full, name, seq) {
   let input = full;
   an.simplified = false;
   if (els.simplifyOn.checked) {
-    setStatus(`${name}: simplifying the background…`);
+    const method = els.simplifyMethod.value;
+    setStatus(`${name}: simplifying the background (${method})…`);
     await new Promise(requestAnimationFrame);
-    const fg = full.getContext('2d', { willReadFrequently: true });
-    const id = fg.getImageData(0, 0, full.width, full.height);
-    const imp = resample(an.importance, W, H, full.width, full.height);
-    const out = simplify(id.data, full.width, full.height, imp, Number(els.simplifyStrength.value));
+    // The slower filters run at the size they will be used at: the fit's working size, or
+    // 1024 px for the model. The guided filter is cheap enough for the full canvas.
+    const cap = method === 'guided' ? Infinity : els.useModel.checked ? 1024 : Math.max(100, Number(els.maxDim.value) || 800);
+    const s = Math.min(1, cap / Math.max(full.width, full.height));
+    let src = full;
+    if (s < 1) {
+      src = document.createElement('canvas');
+      src.width = Math.round(full.width * s); src.height = Math.round(full.height * s);
+      src.getContext('2d').drawImage(full, 0, 0, src.width, src.height);
+    }
+    const sw = src.width, sh = src.height;
+    const id = src.getContext('2d', { willReadFrequently: true }).getImageData(0, 0, sw, sh);
+    const imp = resample(an.importance, W, H, sw, sh);
+    const strength = Number(els.simplifyStrength.value);
+    const t0 = performance.now();
+    let out;
+    if (method === 'guided') out = simplify(id.data, sw, sh, imp, strength);
+    else {
+      const t = new Float32Array(sw * sh);
+      for (let i = 0; i < t.length; i++) t[i] = strength * (1 - imp[i]);
+      out = method === 'kuwahara' ? kuwahara(id.data, sw, sh, t) : method === 'bilateral' ? bilateral(id.data, sw, sh, t) : meanShift(id.data, sw, sh, t);
+    }
+    an.simplifyMs = Math.round(performance.now() - t0);
+    an.simplifyMethod = method;
     input = document.createElement('canvas');
-    input.width = full.width; input.height = full.height;
-    input.getContext('2d').putImageData(new ImageData(out, full.width, full.height), 0, 0);
+    input.width = sw; input.height = sh;
+    input.getContext('2d').putImageData(new ImageData(out, sw, sh), 0, 0);
     an.simplified = true;
     // How much the simplification itself changes the picture, at the an size.
     const small = document.createElement('canvas');
@@ -234,7 +257,7 @@ function prepNote() {
   const parts = [];
   if (analysis.faces.length || analysis.people.length) parts.push(`${analysis.faces.length} face${analysis.faces.length === 1 ? '' : 's'}, ${analysis.people.length} ${analysis.people.length === 1 ? 'person' : 'people'} found`);
   else if (analysis.detectError) parts.push('face detection unavailable');
-  if (analysis.simplified) parts.push(`input simplified (changes the picture by ${fmtScore(analysis.inputScore)})`);
+  if (analysis.simplified) parts.push(`input simplified by ${analysis.simplifyMethod} in ${(analysis.simplifyMs / 1000).toFixed(1)} s (changes the picture by ${fmtScore(analysis.inputScore)})`);
   return parts.length ? '\n' + parts.join('; ') : '';
 }
 
@@ -539,6 +562,9 @@ function options() {
       mergeDelta: Number(els.merge.value),
       minWidth: Number(els.bwMin.value) > 0 ? Number(els.bwMin.value) : undefined,
       maxWidth: Number(els.bwMax.value) > 0 ? Number(els.bwMax.value) : undefined,
+      method: els.clusterMethod.value,
+      k: Number(els.clusterCount.value) || 16,
+      edges: els.edgeMethod.value,
     },
   };
 }
@@ -633,7 +659,7 @@ function onWorkerMessage(e) {
     lastSVG = m.svg;
     els.download.disabled = false;
     els.err.getContext('2d').putImageData(new ImageData(new Uint8ClampedArray(m.errorMap), canvas.width, canvas.height), 0, 0);
-    const regions = m.regions ? `\n${m.regions} color regions, ${m.borders} borders` : '';
+    const regions = m.regions ? `\n${m.regions} color regions` + (m.borders ? `, ${m.borders} borders` : '') : '';
     const widths = m.model.classW.length ? `\nWidths: ${m.model.classW.map((w) => w.toFixed(1)).join(', ')}` : '';
     const what = current.kind === 'refit' ? 'Re-fitted' : current.kind === 'import' ? 'Imported' : 'Done';
     setStatus(`${what} in ${((performance.now() - current.t0) / 1000).toFixed(1)} s` +
@@ -727,6 +753,8 @@ els.imageType.addEventListener('change', () => {
   else scheduleRerun();
 });
 els.merge.addEventListener('input', () => { els.mergeOut.textContent = els.merge.value; scheduleRerun(); });
+for (const el of [els.clusterMethod, els.clusterCount, els.edgeMethod]) el.addEventListener('change', scheduleRerun);
+for (const el of [els.simplifyMethod, els.simplifyStrength]) el.addEventListener('change', () => { if (lastFile) loadImageFile(lastFile); });
 els.bwMin.addEventListener('change', scheduleRerun);
 els.bwMax.addEventListener('change', scheduleRerun);
 els.serverUrl.addEventListener('change', checkModel);
