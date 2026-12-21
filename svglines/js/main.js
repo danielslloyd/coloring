@@ -1,5 +1,7 @@
 // UI for the raster-to-SVG fitter.
 import { importSVG, svgSize, withSize } from './svgimport.js';
+import { imageMaps, importanceMap, autoSubject, resample, simplify, score } from './analysis.js';
+import { detect } from './detect.js';
 
 const $ = (id) => document.getElementById(id);
 const els = {
@@ -10,6 +12,8 @@ const els = {
   imageType: $('imageType'), colorOpts: $('colorOpts'), merge: $('merge'), mergeOut: $('mergeOut'),
   bwMin: $('bwMin'), bwMax: $('bwMax'), modelStatus: $('modelStatus'), serverUrl: $('serverUrl'), temp: $('temp'),
   downloadColor: $('downloadColor'), stopModel: $('stopModel'),
+  overlay: $('origOverlay'), simplifyOn: $('simplifyOn'), simplifyStrength: $('simplifyStrength'),
+  detectOn: $('detectOn'), showImportance: $('showImportance'), rerunModel: $('rerunModel'),
 };
 
 let source = null;   // { canvas, name, outW, outH, drawable, w, h, svgText }
@@ -26,6 +30,9 @@ let colorSVG = null;    // color SVG from the local model, for download
 let lastFile = null;    // the file as loaded, so switching image type can start over from it
 let loadSeq = 0;        // bumps on every load, so a slow model reply for an older file is dropped
 let modelCtrl = null;   // aborts the running model request
+let analysis = null;    // maps, boxes and importance of the color image being worked on
+let userSubject = null; // { name, box } a subject box the user dragged, in analysis pixels
+const ANALYSIS_SIZE = 800;
 
 const lambdaValue = () => 0.5 * Math.pow(10, Number(els.lambda.value) / 40);
 
@@ -46,10 +53,13 @@ async function loadImageFile(blob, name) {
   modelNote = '';
   colorSVG = null;
   lastFile = { blob, name };
+  if (userSubject && userSubject.name !== name) userSubject = null;
+  analysis = null;
+  drawOverlay();
   const seq = ++loadSeq;
   modelCtrl?.abort();
   if (!isSVG && els.imageType.value === 'color') {
-    const svg = await colorSVGFromModel(blob, name);
+    const svg = await colorSVGFromModel(blob, name, seq);
     if (seq !== loadSeq) return; // another image was loaded meanwhile
     if (svg) {
       colorSVG = svg;
@@ -64,7 +74,7 @@ async function loadImageFile(blob, name) {
  * Send an image to the local Unlimited-SVG server. Returns the color SVG text, or null when the
  * server is not running (then the region pipeline works on the image's own colors).
  */
-async function colorSVGFromModel(blob, name) {
+async function colorSVGFromModel(blob, name, seq) {
   const status = await checkModel();
   if (!status?.ready) {
     modelNote = status?.error ? `Local model error: ${status.error}` : 'Local model not running, so borders come straight from the image colors (best for flat-color art)';
@@ -79,6 +89,8 @@ async function colorSVGFromModel(blob, name) {
     const c = document.createElement('canvas');
     c.width = Math.round(img.naturalWidth * s); c.height = Math.round(img.naturalHeight * s);
     c.getContext('2d').drawImage(img, 0, 0, c.width, c.height);
+    const input = await analyze(img, c, name, seq);
+    if (!input) return null; // another image was loaded while this one was being analyzed
     setStatus(`${name}: generating a color SVG with the local model…`);
     const t0 = performance.now();
     const ctrl = new AbortController();
@@ -91,7 +103,7 @@ async function colorSVGFromModel(blob, name) {
     try {
       const res = await fetch(serverUrl() + '/svg', {
         method: 'POST', headers: { 'Content-Type': 'application/json' }, signal: ctrl.signal,
-        body: JSON.stringify({ image: c.toDataURL('image/png'), temperature: Number(els.temp.value) || 0, stream: true }),
+        body: JSON.stringify({ image: input.toDataURL('image/png'), temperature: Number(els.temp.value) || 0, stream: true }),
       });
       if (!res.ok) {
         const data = await res.json().catch(() => ({}));
@@ -128,13 +140,15 @@ async function colorSVGFromModel(blob, name) {
     const secs = ((performance.now() - t0) / 1000).toFixed(0);
     if (stoppedByUser) {
       if (!latest) throw new Error('stopped before it drew anything');
-      modelNote = `Stopped the local model after ${secs} s and used the ${countShapes(latest)} shapes it had drawn`;
+      modelNote = `Stopped the local model after ${secs} s and used the ${countShapes(latest)} shapes it had drawn` + prepNote();
+      modelNote += await scoreNote(latest);
       return latest;
     }
     if (!final) throw new Error('the server closed the connection');
-    modelNote = `Color SVG from local model in ${secs} s` +
+    modelNote = `Color SVG from local model in ${secs} s, ${countShapes(final.svg)} shapes` +
       (final.stopped === 'loop' ? ' (it started repeating itself, so the repeats were cut off)' :
-       final.stopped === 'length' ? ' (it hit the length limit, so parts may be missing)' : '');
+       final.stopped === 'length' ? ' (it hit the length limit, so parts may be missing)' : '') + prepNote();
+    modelNote += await scoreNote(final.svg);
     return final.svg;
   } catch (err) {
     if (err.name === 'AbortError') return null; // superseded by another image
@@ -144,6 +158,187 @@ async function colorSVGFromModel(blob, name) {
     URL.revokeObjectURL(url);
   }
 }
+
+/**
+ * Analyze the image (edges, sharpness, faces, people, subject), and return the canvas to send to
+ * the model: simplified where importance is low, when that option is on.
+ */
+async function analyze(img, full, name, seq) {
+  const s = Math.min(1, ANALYSIS_SIZE / Math.max(img.naturalWidth, img.naturalHeight));
+  const a = document.createElement('canvas');
+  a.width = Math.max(1, Math.round(img.naturalWidth * s)); a.height = Math.max(1, Math.round(img.naturalHeight * s));
+  const ag = a.getContext('2d', { willReadFrequently: true });
+  ag.drawImage(img, 0, 0, a.width, a.height);
+  const W = a.width, H = a.height;
+  const rgba = ag.getImageData(0, 0, W, H).data;
+  let found = { faces: [], people: [] };
+  if (els.detectOn.checked) {
+    setStatus(`${name}: looking for faces and people…`);
+    found = await detect(a);
+    if (seq !== loadSeq) return null;
+  }
+  setStatus(`${name}: measuring edges and detail…`);
+  await new Promise(requestAnimationFrame);
+  const maps = imageMaps(rgba, W, H);
+  const an = { W, H, rgba, maps, faces: found.faces, people: found.people, detectError: found.error, name };
+  an.subject = userSubject?.box || autoSubject(maps, W, H, found);
+  an.importance = importanceMap(maps, W, H, an);
+  els.rerunModel.classList.remove('hidden');
+  let input = full;
+  an.simplified = false;
+  if (els.simplifyOn.checked) {
+    setStatus(`${name}: simplifying the background…`);
+    await new Promise(requestAnimationFrame);
+    const fg = full.getContext('2d', { willReadFrequently: true });
+    const id = fg.getImageData(0, 0, full.width, full.height);
+    const imp = resample(an.importance, W, H, full.width, full.height);
+    const out = simplify(id.data, full.width, full.height, imp, Number(els.simplifyStrength.value));
+    input = document.createElement('canvas');
+    input.width = full.width; input.height = full.height;
+    input.getContext('2d').putImageData(new ImageData(out, full.width, full.height), 0, 0);
+    an.simplified = true;
+    // How much the simplification itself changes the picture, at the an size.
+    const small = document.createElement('canvas');
+    small.width = W; small.height = H;
+    const sg = small.getContext('2d', { willReadFrequently: true });
+    sg.drawImage(input, 0, 0, W, H);
+    an.inputScore = score(rgba, sg.getImageData(0, 0, W, H).data, W, H, { subject: an.subject, maps });
+  }
+  if (seq !== loadSeq) return null;
+  analysis = an;
+  // Show what goes to the model until the model starts drawing.
+  showInOriginal(input);
+  drawOverlay();
+  return input;
+}
+
+function prepNote() {
+  if (!analysis) return '';
+  const parts = [];
+  if (analysis.faces.length || analysis.people.length) parts.push(`${analysis.faces.length} face${analysis.faces.length === 1 ? '' : 's'}, ${analysis.people.length} ${analysis.people.length === 1 ? 'person' : 'people'} found`);
+  else if (analysis.detectError) parts.push('face detection unavailable');
+  if (analysis.simplified) parts.push(`input simplified (changes the picture by ${fmtScore(analysis.inputScore)})`);
+  return parts.length ? '\n' + parts.join('; ') : '';
+}
+
+const fmtScore = (sc) => `ΔE ${sc.colorError.toFixed(1)}` + (sc.subjectColorError != null ? ` (subject ${sc.subjectColorError.toFixed(1)})` : '') +
+  `, edge match ${(sc.edgeMatch * 100).toFixed(0)}%`;
+
+/** Score a color SVG against the original photo. */
+async function scoreNote(svg) {
+  if (!analysis) return '';
+  try {
+    const { W, H } = analysis;
+    const url = URL.createObjectURL(new Blob([withSize(svg, W, H)], { type: 'image/svg+xml' }));
+    const im = new Image();
+    im.src = url;
+    await im.decode();
+    URL.revokeObjectURL(url);
+    const c = document.createElement('canvas');
+    c.width = W; c.height = H;
+    const g = c.getContext('2d', { willReadFrequently: true });
+    g.fillStyle = '#fff'; g.fillRect(0, 0, W, H);
+    g.drawImage(im, 0, 0, W, H);
+    analysis.score = score(analysis.rgba, g.getImageData(0, 0, W, H).data, W, H, { subject: analysis.subject, maps: analysis.maps });
+    console.info('Model SVG vs original:', analysis.score);
+    return `\nModel SVG vs original photo: ${fmtScore(analysis.score)}`;
+  } catch (err) {
+    console.warn('Scoring failed', err);
+    return '';
+  }
+}
+
+function showInOriginal(drawable) {
+  const maxDim = Math.max(100, Number(els.maxDim.value) || 800);
+  const w = drawable.width, h = drawable.height;
+  const s = Math.min(1, maxDim / Math.max(w, h));
+  els.orig.width = Math.max(1, Math.round(w * s)); els.orig.height = Math.max(1, Math.round(h * s));
+  els.orig.getContext('2d').drawImage(drawable, 0, 0, els.orig.width, els.orig.height);
+}
+
+/** Boxes (and optionally the importance map) over the Original panel. */
+function drawOverlay() {
+  const o = els.overlay;
+  if (!analysis || els.imageType.value !== 'color') {
+    o.width = 1; o.height = 1;
+    o.classList.add('hidden');
+    return;
+  }
+  o.classList.remove('hidden');
+  o.width = els.orig.width; o.height = els.orig.height;
+  const g = o.getContext('2d');
+  const k = o.width / analysis.W;
+  g.clearRect(0, 0, o.width, o.height);
+  if (els.showImportance.checked) {
+    const { W, H, importance } = analysis;
+    const img = new ImageData(W, H);
+    for (let i = 0; i < importance.length; i++) {
+      const v = importance[i];
+      img.data[i * 4] = 255 * v; img.data[i * 4 + 1] = 60; img.data[i * 4 + 2] = 255 * (1 - v); img.data[i * 4 + 3] = 140;
+    }
+    const t = document.createElement('canvas');
+    t.width = W; t.height = H;
+    t.getContext('2d').putImageData(img, 0, 0);
+    g.drawImage(t, 0, 0, o.width, o.height);
+  }
+  const lw = Math.max(1.5, o.width / 400);
+  const rect = (b, color, dash = []) => {
+    g.setLineDash(dash.map((d) => d * lw));
+    g.strokeStyle = color; g.lineWidth = lw;
+    g.strokeRect(b.x * k, b.y * k, b.w * k, b.h * k);
+  };
+  for (const p of analysis.people) rect(p, '#2f80ed', [4, 3]);
+  for (const f of analysis.faces) rect(f, '#eb5757');
+  if (analysis.subject) {
+    rect(analysis.subject, '#f2c94c', [8, 4]);
+    // corner handles
+    g.setLineDash([]); g.fillStyle = '#f2c94c';
+    const b = analysis.subject, hs = lw * 4;
+    for (const [x, y] of [[b.x, b.y], [b.x + b.w, b.y], [b.x, b.y + b.h], [b.x + b.w, b.y + b.h]]) g.fillRect(x * k - hs / 2, y * k - hs / 2, hs, hs);
+  }
+}
+
+// Drag the subject box: inside moves it, near a corner resizes it.
+let drag = null;
+function overlayPoint(e) {
+  const r = els.overlay.getBoundingClientRect();
+  return { x: (e.clientX - r.left) / r.width * analysis.W, y: (e.clientY - r.top) / r.height * analysis.H, scale: analysis.W / r.width };
+}
+els.overlay.addEventListener('pointerdown', (e) => {
+  if (!analysis?.subject) return;
+  const p = overlayPoint(e), b = analysis.subject, near = 14 * p.scale;
+  const corner = [[0, 0], [1, 0], [0, 1], [1, 1]].find(([cx, cy]) => Math.hypot(p.x - (b.x + cx * b.w), p.y - (b.y + cy * b.h)) < near);
+  const inside = p.x >= b.x && p.x <= b.x + b.w && p.y >= b.y && p.y <= b.y + b.h;
+  if (!corner && !inside) return;
+  drag = { corner, start: p, box: { ...b } };
+  els.overlay.setPointerCapture(e.pointerId);
+  e.preventDefault();
+});
+els.overlay.addEventListener('pointermove', (e) => {
+  if (!drag) return;
+  const p = overlayPoint(e), dx = p.x - drag.start.x, dy = p.y - drag.start.y, b0 = drag.box;
+  let b;
+  if (drag.corner) {
+    const [cx, cy] = drag.corner;
+    let x0 = b0.x + (cx ? 0 : dx), y0 = b0.y + (cy ? 0 : dy), x1 = b0.x + b0.w + (cx ? dx : 0), y1 = b0.y + b0.h + (cy ? dy : 0);
+    if (x1 < x0) [x0, x1] = [x1, x0];
+    if (y1 < y0) [y0, y1] = [y1, y0];
+    b = { x: x0, y: y0, w: Math.max(8, x1 - x0), h: Math.max(8, y1 - y0) };
+  } else {
+    b = { ...b0, x: b0.x + dx, y: b0.y + dy };
+  }
+  b.x = Math.max(0, Math.min(analysis.W - b.w, b.x)); b.y = Math.max(0, Math.min(analysis.H - b.h, b.y));
+  analysis.subject = b;
+  drawOverlay();
+});
+els.overlay.addEventListener('pointerup', () => {
+  if (!drag) return;
+  drag = null;
+  userSubject = { name: analysis.name, box: { ...analysis.subject } };
+  analysis.importance = importanceMap(analysis.maps, analysis.W, analysis.H, analysis);
+  drawOverlay();
+  setStatus('Subject box moved. Press "Run model again" to use it.');
+});
 
 const countShapes = (svg) => (svg.match(/<(path|rect|circle|ellipse|polygon|polyline|line)\b/g) || []).length;
 
@@ -225,6 +420,7 @@ function setSource(drawable, w, h, name, svgText = null) {
     c.width = cw; c.height = ch;
     c.getContext('2d').drawImage(canvas, 0, 0);
   }
+  drawOverlay();
   els.err.width = cw; els.err.height = ch;
   els.err.getContext('2d').clearRect(0, 0, cw, ch);
   els.fit.innerHTML = '';
@@ -435,6 +631,7 @@ window.addEventListener('paste', (e) => {
 els.sample.addEventListener('click', makeSample);
 function updateImageType() {
   els.colorOpts.classList.toggle('hidden', els.imageType.value !== 'color');
+  drawOverlay();
   if (els.imageType.value === 'color') checkModel();
 }
 function scheduleRerun() {
@@ -451,6 +648,8 @@ els.merge.addEventListener('input', () => { els.mergeOut.textContent = els.merge
 els.bwMin.addEventListener('change', scheduleRerun);
 els.bwMax.addEventListener('change', scheduleRerun);
 els.serverUrl.addEventListener('change', checkModel);
+els.showImportance.addEventListener('change', drawOverlay);
+els.rerunModel.addEventListener('click', () => { if (lastFile) loadImageFile(lastFile.blob, lastFile.name).catch(fail); });
 els.downloadColor.addEventListener('click', () => {
   const text = colorSVG || source?.svgText;
   if (!text) return;
