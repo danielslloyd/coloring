@@ -64,6 +64,15 @@ self.onmessage = (e) => {
         state.cache.push({ lambda: 1e-3, mode: m.opts.widthMode, model: r.model });
         done(id, r, t0);
       }
+    } else if (m.type === 'setModel') {
+      // The brush editor changed the model. It becomes the base for later re-fits; with
+      // refit set, re-fit it now so painted simplify/detail areas take effect.
+      if (!state) throw new Error('Nothing to edit yet.');
+      const f = state.fitter;
+      Object.assign(f.opts, m.opts, { lambdaMap: m.lambdaMap || null, suppressMap: m.suppressMap || null });
+      state.cache = [{ lambda: f.opts.lambda, mode: f.opts.widthMode, model: m.model }];
+      if (m.refit) done(id, refit(f, m.model, progress(id)), t0);
+      else post(id, 'stored', {});
     } else if (m.type === 'refit') {
       if (!state) throw new Error('Nothing to re-fit yet.');
       const f = state.fitter;

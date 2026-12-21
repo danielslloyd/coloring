@@ -52,6 +52,21 @@ These combine into an **importance map** (**Show importance map** tints it, red 
 
 After the model answers, its SVG is rendered and **scored against the original photo**: mean color error in OKLab (ΔE ×100, overall and inside the subject box; about 2 is barely visible, 10 clearly off) and **edge match**, the F1 score of the rendering's major edges against the photo's within 2 px. The status line shows both, and how much the simplification itself changed the input.
 
+## Brush editor
+
+The **Edit** panel below the results works on the current fit, with the original image faded underneath. Changes become the download and the starting point for later re-fits.
+
+| Tool | Key | What it does |
+|---|---|---|
+| Draw | D | Freehand line, fitted to Béziers. Its ends snap onto nearby points or lines, so it can close shapes. |
+| Move | M | Drag a point (its curves follow), or grab a curve anywhere to bend it. |
+| Erase | E | Cuts away the parts of curves under the brush. Re-fits won't bring them back. |
+| Make cell | C | Paint an area that should be one cell: curves mostly inside it are removed, and open ends in or next to it are joined to each other or to the nearest line. |
+| Simplify | S | Paint where you want fewer, smoother curves. That area re-fits with 8× the simplicity cost. |
+| Detail | A | Paint where you want more detail kept. That area re-fits with about 1/8 the cost. |
+
+Drawn and moved curves are **locked** (shown in purple): re-fits never move, merge or remove them. Undo and redo use Ctrl+Z and Ctrl+Shift+Z. "Clear marks" removes painted simplify, detail and erase areas.
+
 ## Files
 
 - `index.html`, `style.css`, `js/main.js`: the test page, with the original, the fit, an error map and an SVG download
@@ -65,6 +80,7 @@ After the model answers, its SVG is rendered and **scored against the original p
 - `js/detect.js`: face and person detection with MediaPipe Tasks
 - `server/`: optional local Unlimited-SVG server (Python, NVIDIA GPU)
 - `js/svgimport.js`: SVG import (path parsing, arcs to cubics, shapes, transforms)
+- `js/editor.js`, `editor.css`: the brush editor
 - `js/svg.js`: SVG export, which joins curves into longer paths where they continue smoothly
 
 ## Roadmap
