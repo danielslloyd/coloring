@@ -26,6 +26,8 @@ export function oklab(r, g, b) {
   ];
 }
 
+import { kmeansLabels, slicLabels, felzenszwalbLabels, canny, xdog, gradientMagnitude } from './methods.js';
+
 const dist = (a, b) => Math.hypot(a[0] - b[0], a[1] - b[1], a[2] - b[2]);
 
 /**
@@ -42,32 +44,18 @@ export function colorTarget(rgba, W, H, opts = {}) {
   const minW = opts.minWidth ?? 1.5 * scale, maxW = opts.maxWidth ?? 6 * scale;
   const minRegion = opts.minRegion ?? Math.max(12, Math.round(N * 0.00004));
 
-  // --- 1. palette from colors that cover real area
-  const counts = new Map();
-  const key = new Uint32Array(N);
-  for (let i = 0, j = 0; i < N; i++, j += 4) {
-    // Composite over white, then quantize lightly (5 bits per channel) to group near-identical colors.
-    const a = rgba[j + 3] / 255;
-    const r = Math.round(rgba[j] * a + 255 * (1 - a)), g = Math.round(rgba[j + 1] * a + 255 * (1 - a)), b = Math.round(rgba[j + 2] * a + 255 * (1 - a));
-    const k = ((r >> 3) << 10) | ((g >> 3) << 5) | (b >> 3);
-    key[i] = k;
-    counts.set(k, (counts.get(k) || 0) + 1);
+  // --- 1. label pixels: palette (default), k-means, k-means with position, or SLIC superpixels
+  let lab, pal;
+  const method = opts.method || 'palette';
+  if (method === 'kmeans' || method === 'kmeansxy') {
+    ({ lab, pal } = kmeansLabels(rgba, W, H, Math.max(2, opts.k || 16), method === 'kmeansxy' ? 1 : 0));
+  } else if (method === 'felzenszwalb') {
+    ({ lab, pal } = felzenszwalbLabels(rgba, W, H, 240 / Math.max(2, opts.k || 16)));
+  } else if (method === 'slic') {
+    ({ lab, pal } = slicLabels(rgba, W, H, Math.max(20, (opts.k || 16) * 50)));
+  } else {
+    ({ lab, pal } = paletteLabels(rgba, W, H, N));
   }
-  const minCount = Math.max(8, N * 0.0002);
-  let palette = [...counts.entries()].filter(([, c]) => c >= minCount).sort((a, b) => b[1] - a[1]).slice(0, 256);
-  if (!palette.length) palette = [...counts.entries()].sort((a, b) => b[1] - a[1]).slice(0, 1);
-  const unpack = (k) => [((k >> 10) & 31) * 8 + 4, ((k >> 5) & 31) * 8 + 4, (k & 31) * 8 + 4];
-  const pal = palette.map(([k]) => oklab(...unpack(k)));
-  // Label each distinct quantized color once.
-  const labelOf = new Map();
-  for (const k of counts.keys()) {
-    const c = oklab(...unpack(k));
-    let best = 0, bd = Infinity;
-    for (let p = 0; p < pal.length; p++) { const d = dist(c, pal[p]); if (d < bd) { bd = d; best = p; } }
-    labelOf.set(k, best);
-  }
-  const lab = new Int32Array(N);
-  for (let i = 0; i < N; i++) lab[i] = labelOf.get(key[i]);
 
   // --- 2. connected regions (4-connected) of equal label
   const reg = new Int32Array(N).fill(-1);
@@ -179,22 +167,82 @@ export function colorTarget(rgba, W, H, opts = {}) {
       if (c > T[i]) T[i] = c;
     }
   };
-  const pairW = new Map();
+  const edgeMethod = opts.edges || 'borders';
   let borders = 0;
-  for (let i = 0; i < N; i++) {
-    const x = i % W, y = (i / W) | 0;
-    const a = labels[i];
-    for (const [j, mx, my] of [[x < W - 1 ? i + 1 : -1, x + 1, y + 0.5], [i < N - W ? i + W : -1, x + 0.5, y + 1]]) {
-      if (j < 0) continue;
-      const b = labels[j];
-      if (a === b) continue;
-      const k = a < b ? a * 1e6 + b : b * 1e6 + a;
-      let w = pairW.get(k);
-      if (w === undefined) { w = widthFor(a, b); pairW.set(k, w); borders++; }
-      stamp(mx, my, w);
+  if (edgeMethod === 'xdog') {
+    // Ink-drawing lines straight from the image; regions are kept for the Clusters layer.
+    T.set(xdog(rgba, W, H));
+  } else if (edgeMethod === 'canny') {
+    const { edges, strength } = canny(rgba, W, H);
+    for (let i = 0; i < N; i++) if (edges[i]) stamp((i % W) + 0.5, ((i / W) | 0) + 0.5, minW + (maxW - minW) * Math.pow(strength[i], 0.7));
+  } else {
+    // Region borders. With 'agree', a border is kept only where the image itself has an edge
+    // along it, which drops borders that clustering invented inside smooth gradients.
+    let keep = null;
+    if (edgeMethod === 'agree') {
+      const g = gradientMagnitude(rgba, W, H, Math.max(1, Math.sqrt(N) / 700));
+      const sorted = Float32Array.from(g.filter((_, i) => i % 7 === 0)).sort();
+      const ref = sorted[Math.floor(sorted.length * 0.9)] || 1e-6;
+      const gs = new Map(), gc = new Map();
+      for (let i = 0; i < N; i++) {
+        const x = i % W, a = labels[i];
+        for (const j of [x < W - 1 ? i + 1 : -1, i < N - W ? i + W : -1]) {
+          if (j < 0 || labels[j] === a) continue;
+          const b = labels[j], k = a < b ? a * 1e6 + b : b * 1e6 + a;
+          gs.set(k, (gs.get(k) || 0) + Math.max(g[i], g[j])); gc.set(k, (gc.get(k) || 0) + 1);
+        }
+      }
+      keep = new Set();
+      for (const [k, v] of gs) if (v / gc.get(k) > 0.35 * ref) keep.add(k);
+    }
+    const pairW = new Map();
+    for (let i = 0; i < N; i++) {
+      const x = i % W, y = (i / W) | 0;
+      const a = labels[i];
+      for (const [j, mx, my] of [[x < W - 1 ? i + 1 : -1, x + 1, y + 0.5], [i < N - W ? i + W : -1, x + 0.5, y + 1]]) {
+        if (j < 0) continue;
+        const b = labels[j];
+        if (a === b) continue;
+        const k = a < b ? a * 1e6 + b : b * 1e6 + a;
+        if (keep && !keep.has(k)) continue;
+        let w = pairW.get(k);
+        if (w === undefined) { w = widthFor(a, b); pairW.set(k, w); borders++; }
+        stamp(mx, my, w);
+      }
     }
   }
   const ink = new Uint8Array(N);
   for (let i = 0; i < N; i++) ink[i] = T[i] > 0.5 ? 1 : 0;
   return { T, ink, regions: colors.length, borders, labels, colors };
+}
+
+/** Palette from colors that cover real area; each pixel gets the nearest palette color. */
+function paletteLabels(rgba, W, H, N) {
+  const counts = new Map();
+  const key = new Uint32Array(N);
+  for (let i = 0, j = 0; i < N; i++, j += 4) {
+    // Composite over white, then quantize lightly (5 bits per channel) to group near-identical colors.
+    const a = rgba[j + 3] / 255;
+    const r = Math.round(rgba[j] * a + 255 * (1 - a)), g = Math.round(rgba[j + 1] * a + 255 * (1 - a)), b = Math.round(rgba[j + 2] * a + 255 * (1 - a));
+    const k = ((r >> 3) << 10) | ((g >> 3) << 5) | (b >> 3);
+    key[i] = k;
+    counts.set(k, (counts.get(k) || 0) + 1);
+  }
+  const minCount = Math.max(8, N * 0.0002);
+  let palette = [...counts.entries()].filter(([, c]) => c >= minCount).sort((a, b) => b[1] - a[1]).slice(0, 256);
+  if (!palette.length) palette = [...counts.entries()].sort((a, b) => b[1] - a[1]).slice(0, 1);
+  const unpack = (k) => [((k >> 10) & 31) * 8 + 4, ((k >> 5) & 31) * 8 + 4, (k & 31) * 8 + 4];
+  const pal = palette.map(([k]) => oklab(...unpack(k)));
+  // Label each distinct quantized color once.
+  const labelOf = new Map();
+  for (const k of counts.keys()) {
+    const c = oklab(...unpack(k));
+    let best = 0, bd = Infinity;
+    for (let p = 0; p < pal.length; p++) { const d = dist(c, pal[p]); if (d < bd) { bd = d; best = p; } }
+    labelOf.set(k, best);
+  }
+  const lab = new Int32Array(N);
+  for (let i = 0; i < N; i++) lab[i] = labelOf.get(key[i]);
+  return { lab, pal };
+
 }

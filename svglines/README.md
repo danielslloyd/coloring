@@ -34,23 +34,26 @@ The rasterized SVG becomes the target the loss is measured against, so the Simpl
 
 Set **Image type** to **Color image** to draw lines on the borders between colors:
 
-1. **Color SVG.** A photo or other raster goes through [Unlimited-SVG](https://huggingface.co/baidu/Unlimited-SVG) on your own GPU, using the small local server in `server/` (see its README). The page checks `http://127.0.0.1:8790` and works the same online or locally. If the server isn't running, the image's own colors are used directly, which works well for flat-color art. A color SVG you drop in is used as-is. **Download color SVG** saves the intermediate.
-2. **Regions** (`js/regions.js`). Each pixel is labeled with a palette color in OKLab. Tiny slivers fold into their neighbors, and neighboring regions closer than **Merge similar colors** become one.
-3. **Border widths.** Each border is drawn with a width that grows with the color contrast between its two regions, times the size of the smaller region. So big, high-contrast outlines come out bold and small, subtle details thin. The range defaults to 1.5–6 px at 800 px and can be set by hand.
-4. That border drawing is fitted exactly like a line drawing, so Simplicity, the width modes and the error map all apply.
+1. **Color SVG (optional, off by default).** With **Use the local Unlimited-SVG model first** on, a photo or other raster goes through [Unlimited-SVG](https://huggingface.co/baidu/Unlimited-SVG) on your own GPU, using the small local server in `server/` (see its README). The page checks `http://127.0.0.1:8790` and works the same online or locally. Otherwise, or if the server isn't running, the image's own colors are used directly. A color SVG you drop in is used as-is. **Download color SVG** saves the intermediate.
+2. **Regions** (`js/regions.js`, `js/methods.js`). **Group colors by** picks how pixels get labeled: *Palette* (exact colors, nearest palette color in OKLab), *k-means color + position* (OKLab plus pixel position, so groups stay compact), *SLIC superpixels* (tidy, evenly sized regions), or *Felzenszwalb* (graph segmentation: small regions where there is detail, big ones where it is calm). **Groups** sets the count or scale. Tiny slivers fold into their neighbors, and neighboring regions closer than **Merge similar colors** become one.
+3. **Lines from.** *Region borders* (default), *Borders the image agrees with* (drops borders that clustering invented inside smooth gradients), *Canny edges* (thin, connected, width from edge strength), or *XDoG ink drawing* (difference of Gaussians, the most ink-drawing-like).
+4. **Border widths.** Each border is drawn with a width that grows with the color contrast between its two regions, times the size of the smaller region. So big, high-contrast outlines come out bold and small, subtle details thin. The range defaults to 1.5–6 px at 800 px and can be set by hand.
+5. That border drawing is fitted exactly like a line drawing, so Simplicity, the width modes and the error map all apply.
 
-### Before and after the model (`js/analysis.js`, `js/detect.js`)
+### Analysis, simplification and layers (`js/analysis.js`, `js/methods.js`, `js/detect.js`)
 
-When a raster goes to the local model, the page first analyzes it at 800 px:
+A color raster is first analyzed at 800 px:
 
 - **Edges at three blur levels.** Edges that survive heavy blur are major outlines; edges that only show unblurred are texture.
 - **Sharpness field.** Local high-frequency energy, which marks in-focus, detailed areas.
 - **Faces and people** (red and blue boxes), found in the page with MediaPipe (WebAssembly, loaded from the CDN on first use; nothing leaves the browser). Small faces are also looked for in zoomed tiles. If the detector can't load, the rest still works.
-- **Subject box** (yellow): the biggest person, else the biggest face grown to head and shoulders, else the area holding most of the sharp detail. Drag it, or its corners, then press **Run model again**.
+- **Subject box** (yellow): the biggest person, else the biggest face grown to head and shoulders, else the area holding most of the sharp detail. Drag it, or its corners, then press **Start over with these settings**.
 
-These combine into an **importance map** (**Show importance map** tints it, red high and blue low). With **Simplify unimportant areas first** on, the image sent to the model is smoothed with an edge-preserving (guided) filter: strongly where importance is low, lightly on faces and the subject. Outlines and gradients stay; texture and noise go. There's no color reduction on purpose: posterizing turns gradients into jagged blobs, which made the model slower and less faithful.
+These combine into an **importance map** (**Show importance map** tints it, red high and blue low). With **Simplify unimportant areas first** on, the image is smoothed before clustering (and before the model, if it's on): strongly where importance is low, lightly on faces and the subject. **Simplify with** picks the filter: *guided* (smooth, fastest), *Kuwahara* (anisotropic, painterly patches that follow strokes), *mean shift* (pulls pixels to local color modes, flattest), or *bilateral, iterated* (classic, predictable). Outlines and gradients stay; texture and noise go. There's no color reduction on purpose: posterizing turns gradients into jagged blobs, which made the model slower and less faithful.
 
-After the model answers, its SVG is rendered and **scored against the original photo**: mean color error in OKLab (ΔE ×100, overall and inside the subject box; about 2 is barely visible, 10 clearly off) and **edge match**, the F1 score of the rendering's major edges against the photo's within 2 px. The status line shows both, and how much the simplification itself changed the input.
+The clusters (and the model's SVG, if used) are **scored against the original photo**: mean color error in OKLab (ΔE ×100, overall and inside the subject box; about 2 is barely visible, 10 clearly off) and **edge match**, the F1 score of the rendering's major edges against the photo's within 2 px. The status line shows both, and how much the simplification itself changed the input.
+
+The **Original** panel's picker shows any stage: original, simplified, model SVG, clusters (each region in its mean color) or the border target. The **Fit** panel can be drawn **over** any of those, with an opacity slider, so the lines can always be checked against the real photo.
 
 ## Brush editor
 
@@ -77,6 +80,7 @@ Drawn and moved curves are **locked** (shown in purple): re-fits never move, mer
 - `js/fitter.js`: the model, soft renderer, gradients, optimizer and structural edits
 - `js/regions.js`: color regions, merging, and the border drawing with contrast × size widths
 - `js/analysis.js`: edge and sharpness maps, importance map, guided-filter simplification, scoring against the original
+- `js/methods.js`: alternative stages: Kuwahara, mean shift and bilateral filters; k-means, SLIC and Felzenszwalb clustering; Canny and XDoG edges
 - `js/detect.js`: face and person detection with MediaPipe Tasks
 - `server/`: optional local Unlimited-SVG server (Python, NVIDIA GPU)
 - `js/svgimport.js`: SVG import (path parsing, arcs to cubics, shapes, transforms)
