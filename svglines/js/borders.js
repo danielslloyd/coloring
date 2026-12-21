@@ -25,7 +25,6 @@ export const METHODS = {
   slic: { label: 'SLIC superpixels', kind: 'regions', params: [{ key: 'count', label: 'Superpixels', min: 50, max: 4000, step: 50, def: 300 }, { key: 'compact', label: 'Compactness', min: 1, max: 40, step: 1, def: 10 }, merge, realEdges] },
   felzenszwalb: { label: 'Felzenszwalb', kind: 'regions', params: [{ key: 'scale', label: 'Scale', min: 2, max: 200, step: 1, def: 15 }, merge, realEdges] },
   canny: { label: 'Canny edges', kind: 'edges', params: [{ key: 'sigma', label: 'Blur px (0 = auto)', min: 0, max: 6, step: 0.5, def: 0 }, { key: 'low', label: 'Low threshold', min: 0.05, max: 0.9, step: 0.05, def: 0.3 }, { key: 'high', label: 'High threshold', min: 0.1, max: 1, step: 0.05, def: 0.6 }] },
-  model: { label: 'Unlimited-SVG (local GPU)', kind: 'regions', params: [merge, realEdges] },
   major: { label: 'Multi-scale edges (major outlines)', kind: 'edges', params: [{ key: 'floor', label: 'Ignore below', min: 0, max: 0.9, step: 0.05, def: 0.25 }] },
   xdog: { label: 'XDoG ink drawing', kind: 'edges', params: [{ key: 'sigma', label: 'Blur px (0 = auto)', min: 0, max: 6, step: 0.5, def: 0 }, { key: 'eps', label: 'Threshold', min: 0, max: 1, step: 0.05, def: 0.25 }, { key: 'phi', label: 'Sharpness', min: 1, max: 20, step: 1, def: 6 }] },
 };
@@ -66,13 +65,6 @@ export class BorderEngine {
     this.inputs = new Map();
     this.traces = new Map();
     this.grad = null;
-    this.model = null; // the model's drawing as RGBA at the working size, once it has one
-  }
-
-  /** The Unlimited-SVG drawing arrived (or went away): its instances trace again. */
-  setModel(rgba) {
-    this.model = rgba;
-    for (const k of [...this.traces.keys()]) if (k.startsWith('model')) this.traces.delete(k);
   }
 
   /** The image smoothed by a simplify filter, more where importance is low (cached). */
@@ -102,8 +94,7 @@ export class BorderEngine {
     if (t) return t;
     const t0 = performance.now();
     const { W, H } = this, N = W * H, p = inst.params, m = METHODS[inst.method];
-    if (inst.method === 'model' && !this.model) return { trace: new Float32Array(N), ms: 0, missing: true };
-    const src = inst.method === 'model' ? this.model : m.filter ? this.input(inst.method, p.strength) : this.rgba;
+    const src = m.filter ? this.input(inst.method, p.strength) : this.rgba;
     const trace = new Float32Array(N);
     let info = {};
     if (m.kind === 'regions') {
@@ -111,7 +102,7 @@ export class BorderEngine {
         inst.method === 'kmeansxy' ? kmeansLabels(src, W, H, p.k, 1) :
         inst.method === 'slic' ? slicLabels(src, W, H, p.count, p.compact) :
         inst.method === 'felzenszwalb' ? felzenszwalbLabels(src, W, H, p.scale) :
-        // Simplify filters, the model and Palette: the flattened image's own colors.
+        // Simplify filters and Palette: the flattened image's own colors.
         paletteLabels(src, W, H, N);
       // SLIC labels can come out in pieces; fold pieces under a quarter superpixel back in.
       const minRegion = inst.method === 'slic' ? Math.round(N / p.count / 4) : 0;

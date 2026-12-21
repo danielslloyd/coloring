@@ -35,7 +35,7 @@
             <div id="importanceList"></div>
             <label class="inline"><input type="checkbox" id="showImportance"> Show importance map</label>
             <small>The parts add up by weight into one heatmap (the Importance layer). Hover a part to see it. Red boxes are faces, blue are people, yellow is the subject: drag it, or its corners.</small>
-            <button type="button" id="rerunModel" class="secondary hidden">Start over with these settings</button>
+            <button type="button" id="restart" class="secondary hidden">Start over with these settings</button>
           </section>
           <section class="stage">
             <h3>Borders <small>each method traces where lines go</small></h3>
@@ -55,13 +55,6 @@
             <label class="col"><span class="paramHead">Loss weight per unit <output id="boostOut"></output></span>
               <input type="range" id="boost" min="0.1" max="8" step="0.05" value="0.75"></label>
             <small>Every method draws its own edges on one canvas; lines a pixel or two apart become one. Along a line, missing it costs the weights of the methods that drew it (× this, × importance). Extra ink where nobody drew costs 1. Thickness comes from contrast and importance.</small>
-            <div id="modelOpts" class="col hidden">
-              <div id="modelStatus" class="modelStatus">Local model: checking…</div>
-              <button type="button" id="stopModel" class="hidden">Stop and use what's drawn</button>
-              <label>Server <input type="text" id="serverUrl" value="http://127.0.0.1:8790"></label>
-              <label>Temperature <input type="number" id="temp" min="0" max="1.5" step="0.1" value="0"></label>
-              <small>Unlimited-SVG runs on your own GPU (<a href="https://github.com/danielslloyd/coloring/tree/master/svglines/server" target="_blank" rel="noopener">setup</a>).</small>
-            </div>
             <div class="row">Border width
               <input type="number" id="bwMin" min="0.5" step="0.5" placeholder="thin">
               <input type="number" id="bwMax" min="0.5" step="0.5" placeholder="bold">
@@ -107,7 +100,6 @@
 
       <button id="run" type="button" disabled>Fit from scratch</button>
       <button id="download" type="button" class="secondary" disabled>Download SVG</button>
-      <button id="downloadColor" type="button" class="secondary hidden">Download color SVG</button>
       <div id="status" class="status">Load an image to start.</div>
     </aside>
 
@@ -116,7 +108,6 @@
         <figcaption>Layer <select id="origLayer" class="layerSelect">
           <option value="original">Original</option>
           <option value="simplified">Simplified</option>
-          <option value="model">Model SVG</option>
           <option value="clusters">Clusters</option>
           <option value="borders">Borders (fit target)</option>
         </select></figcaption>
@@ -127,7 +118,6 @@
           <option value="none">nothing</option>
           <option value="original">Original</option>
           <option value="simplified">Simplified</option>
-          <option value="model">Model SVG</option>
           <option value="clusters">Clusters</option>
         </select></label> <input type="range" id="underOpacity" min="0.1" max="1" step="0.05" value="0.45" title="Layer opacity"></figcaption>
         <div class="frame" id="fitFrame"><canvas id="ghostCanvas" class="hidden"></canvas><div id="fit"></div></div>
