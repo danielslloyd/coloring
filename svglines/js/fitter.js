@@ -2,7 +2,8 @@
 //
 // Model: nodes (shared end points) and strokes (cubic Béziers between two nodes, with a width).
 // Loss: sum over pixels of (coverage - target)^2, where coverage is a soft rendering of the
-// strokes (round caps, like SVG), plus a per-stroke complexity cost `lambda`.
+// strokes (round caps, like SVG), plus a per-stroke complexity cost `lambda`. An optional
+// per-pixel weight `Wt` (from the color pipeline's votes) makes some pixels matter more.
 // Continuous parameters are optimized with Adam using analytic gradients; structural edits
 // (prune, merge, split, add) are accepted only when they lower loss + lambda * strokeCount.
 
@@ -33,6 +34,7 @@ export class Fitter {
     this.W = W; this.H = H;
     this.T = target.T;
     this.ink = target.ink;
+    this.Wt = target.Wt || null; // per-pixel loss weight, 1 when absent
     this.opts = Object.assign({
       lambda: 6,            // complexity cost per stroke, in pixel-error units
       widthMode: 'free',    // 'free' | 'one' | 'two'
@@ -41,7 +43,7 @@ export class Fitter {
       initTol: 1.0,
     }, opts);
     let s = 0;
-    for (let i = 0; i < this.T.length; i++) s += this.T[i] * this.T[i];
+    for (let i = 0; i < this.T.length; i++) s += (this.Wt ? this.Wt[i] : 1) * this.T[i] * this.T[i];
     this.sumT2 = s;
     // Distance inside ink to the background (stroke half-width estimate) and outside ink to the ink.
     const bg = new Uint8Array(W * H);
@@ -185,13 +187,13 @@ export class Fitter {
     }
     if (extra) for (const e of extra) this.raster(buf, -1, e.c, e.w, s, bh, null);
     let L = 0;
-    const W = this.W, T = this.T;
+    const W = this.W, T = this.T, Wt = this.Wt;
     for (let y = 0; y < bh; y++) {
       for (let x = 0; x < buf.w; x++) {
         const i = y * buf.w + x;
         const c = buf.stamp[i] === buf.cur ? sigmoid(-buf.score[i] / s) : 0;
-        const t = T[(y + y0) * W + x + x0];
-        L += (c - t) * (c - t);
+        const j = (y + y0) * W + x + x0, t = T[j];
+        L += (Wt ? Wt[j] : 1) * (c - t) * (c - t);
       }
     }
     return L;
@@ -239,12 +241,12 @@ export class Fitter {
       const d = Math.sqrt(dx * dx + dy * dy);
       const c = sigmoid((w / 2 - d) / s);
       const t = T[i];
-      const r = c - t;
-      loss += r * r - t * t;
-      err[k] += r * r;
+      const r = c - t, wt = this.Wt ? this.Wt[i] : 1;
+      loss += wt * (r * r - t * t);
+      err[k] += wt * r * r;
       const tk = buf.tt[i];
-      errBin[k * BINS + Math.min(BINS - 1, (tk * BINS) | 0)] += r * r;
-      const g = 2 * r * c * (1 - c) / s;
+      errBin[k * BINS + Math.min(BINS - 1, (tk * BINS) | 0)] += wt * r * r;
+      const g = 2 * wt * r * c * (1 - c) / s;
       if (free) gs[k * 5 + 4] += 0.5 * g; else gc[st.cls] += 0.5 * g;
       if (d < 1e-4) continue;
       const gx = g * dx / d, gy = g * dy / d;
@@ -752,7 +754,7 @@ export class Fitter {
       let c = 0;
       if (buf.stamp[i] === buf.cur) c = sigmoid(-buf.score[i] / s);
       const t = T[i];
-      inter += Math.min(c, t); uni += Math.max(c, t); loss += (c - t) * (c - t);
+      inter += Math.min(c, t); uni += Math.max(c, t); loss += (this.Wt ? this.Wt[i] : 1) * (c - t) * (c - t);
       const match = Math.min(c, t), miss = Math.max(0, t - c), extra = Math.max(0, c - t);
       const j = i * 4;
       img[j] = 255 - 170 * match - 30 * miss - 230 * extra;
