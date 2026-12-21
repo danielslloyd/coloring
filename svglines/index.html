@@ -35,17 +35,22 @@
           </div>
           <small>Borders get bolder with stronger color contrast and bigger shapes.</small>
           <div class="model">
-            <div id="modelStatus" class="modelStatus">Local model: checking…</div>
-            <button type="button" id="stopModel" class="hidden">Stop and use what's drawn</button>
-            <label>Server <input type="text" id="serverUrl" value="http://127.0.0.1:8790"></label>
-            <label>Temperature <input type="number" id="temp" min="0" max="1.5" step="0.1" value="0"></label>
             <label class="inline"><input type="checkbox" id="detectOn" checked> Find faces and people</label>
             <label class="inline"><input type="checkbox" id="simplifyOn" checked> Simplify unimportant areas first</label>
             <label class="col">Simplify strength <input type="range" id="simplifyStrength" min="0" max="1" step="0.05" value="0.7"></label>
             <label class="inline"><input type="checkbox" id="showImportance"> Show importance map</label>
-            <button type="button" id="rerunModel" class="secondary hidden">Run model again</button>
             <small>Red boxes are faces, blue are people, yellow is the subject: drag it, or its corners, to change what keeps the most detail.</small>
-            <small>Photos and other non-flat images go through Unlimited-SVG on your own GPU first. <a href="https://github.com/danielslloyd/coloring/tree/master/svglines/server" target="_blank" rel="noopener">Setup</a></small>
+            <button type="button" id="rerunModel" class="secondary hidden">Start over with these settings</button>
+          </div>
+          <div class="model">
+            <label class="inline"><input type="checkbox" id="useModel"> Use the local Unlimited-SVG model first</label>
+            <div id="modelOpts" class="col hidden">
+              <div id="modelStatus" class="modelStatus">Local model: checking…</div>
+              <button type="button" id="stopModel" class="hidden">Stop and use what's drawn</button>
+              <label>Server <input type="text" id="serverUrl" value="http://127.0.0.1:8790"></label>
+              <label>Temperature <input type="number" id="temp" min="0" max="1.5" step="0.1" value="0"></label>
+              <small>Runs on your own GPU (<a href="https://github.com/danielslloyd/coloring/tree/master/svglines/server" target="_blank" rel="noopener">setup</a>). Off by default.</small>
+            </div>
           </div>
         </div>
       </fieldset>
@@ -93,11 +98,23 @@
 
     <section class="views">
       <figure>
-        <figcaption>Original</figcaption>
+        <figcaption>Layer <select id="origLayer" class="layerSelect">
+          <option value="original">Original</option>
+          <option value="simplified">Simplified</option>
+          <option value="model">Model SVG</option>
+          <option value="clusters">Clusters</option>
+          <option value="borders">Borders (fit target)</option>
+        </select></figcaption>
         <div class="frame"><div class="stack"><canvas id="orig"></canvas><canvas id="origOverlay" class="hidden"></canvas></div></div>
       </figure>
       <figure>
-        <figcaption>Fit <label class="inline"><input type="checkbox" id="ghost"> show original under it</label></figcaption>
+        <figcaption>Fit <label class="inline">over <select id="underLayer" class="layerSelect">
+          <option value="none">nothing</option>
+          <option value="original">Original</option>
+          <option value="simplified">Simplified</option>
+          <option value="model">Model SVG</option>
+          <option value="clusters">Clusters</option>
+        </select></label> <input type="range" id="underOpacity" min="0.1" max="1" step="0.05" value="0.45" title="Layer opacity"></figcaption>
         <div class="frame" id="fitFrame"><canvas id="ghostCanvas" class="hidden"></canvas><div id="fit"></div></div>
       </figure>
       <figure>

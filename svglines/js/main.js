@@ -6,7 +6,9 @@ import { detect } from './detect.js';
 const $ = (id) => document.getElementById(id);
 const els = {
   file: $('file'), drop: $('drop'), sample: $('sample'), run: $('run'), download: $('download'),
-  status: $('status'), orig: $('orig'), err: $('err'), fit: $('fit'), ghost: $('ghost'), ghostCanvas: $('ghostCanvas'),
+  status: $('status'), orig: $('orig'), err: $('err'), fit: $('fit'), ghostCanvas: $('ghostCanvas'),
+  origLayer: $('origLayer'), underLayer: $('underLayer'), underOpacity: $('underOpacity'),
+  useModel: $('useModel'), modelOpts: $('modelOpts'),
   widthMode: $('widthMode'), widthInputs: $('widthInputs'), w1: $('w1'), w2: $('w2'),
   lambda: $('lambda'), lambdaOut: $('lambdaOut'), effort: $('effort'), maxDim: $('maxDim'), invert: $('invert'),
   imageType: $('imageType'), colorOpts: $('colorOpts'), merge: $('merge'), mergeOut: $('mergeOut'),
@@ -58,13 +60,29 @@ async function loadImageFile(blob, name) {
   drawOverlay();
   const seq = ++loadSeq;
   modelCtrl?.abort();
+  layers.clear();
   if (!isSVG && els.imageType.value === 'color') {
-    const svg = await colorSVGFromModel(blob, name, seq);
-    if (seq !== loadSeq) return; // another image was loaded meanwhile
-    if (svg) {
-      colorSVG = svg;
-      blob = new Blob([svg], { type: 'image/svg+xml' });
-      return loadImageFile2(blob, name, true);
+    const img = await decodeImage(blob);
+    if (seq !== loadSeq) return;
+    setLayer('original', img);
+    const s = Math.min(1, 2048 / Math.max(img.naturalWidth, img.naturalHeight));
+    const full = document.createElement('canvas');
+    full.width = Math.round(img.naturalWidth * s); full.height = Math.round(img.naturalHeight * s);
+    full.getContext('2d').drawImage(img, 0, 0, full.width, full.height);
+    const input = await analyze(img, full, name, seq);
+    if (!input) return; // another image was loaded meanwhile
+    modelNote = prepNote().replace(/^\n/, '');
+    if (els.useModel.checked) {
+      const svg = await colorSVGFromModel(input, img, name);
+      if (seq !== loadSeq) return;
+      if (svg) {
+        colorSVG = svg;
+        return loadImageFile2(new Blob([svg], { type: 'image/svg+xml' }), name, true);
+      }
+    }
+    if (analysis?.simplified) {
+      const b = await new Promise((r) => input.toBlob(r, 'image/png'));
+      return loadImageFile2(b, name, false);
     }
   }
   return loadImageFile2(blob, name, isSVG);
@@ -74,23 +92,13 @@ async function loadImageFile(blob, name) {
  * Send an image to the local Unlimited-SVG server. Returns the color SVG text, or null when the
  * server is not running (then the region pipeline works on the image's own colors).
  */
-async function colorSVGFromModel(blob, name, seq) {
+async function colorSVGFromModel(input, img, name) {
   const status = await checkModel();
   if (!status?.ready) {
-    modelNote = status?.error ? `Local model error: ${status.error}` : 'Local model not running, so borders come straight from the image colors (best for flat-color art)';
+    modelNote = (status?.error ? `Local model error: ${status.error}` : 'Local model not running, so borders come from the image colors') + prepNote();
     return null;
   }
-  const url = URL.createObjectURL(blob);
   try {
-    const img = new Image();
-    img.src = url;
-    await img.decode();
-    const s = Math.min(1, 2048 / Math.max(img.naturalWidth, img.naturalHeight));
-    const c = document.createElement('canvas');
-    c.width = Math.round(img.naturalWidth * s); c.height = Math.round(img.naturalHeight * s);
-    c.getContext('2d').drawImage(img, 0, 0, c.width, c.height);
-    const input = await analyze(img, c, name, seq);
-    if (!input) return null; // another image was loaded while this one was being analyzed
     setStatus(`${name}: generating a color SVG with the local model…`);
     const t0 = performance.now();
     const ctrl = new AbortController();
@@ -127,7 +135,7 @@ async function colorSVGFromModel(blob, name, seq) {
           if (msg.svg) final = msg;
           else if (msg.partial) {
             latest = msg.partial;
-            drawPreview(latest, img.naturalWidth, img.naturalHeight);
+            drawPreview(latest);
             setStatus(`${name}: the local model is drawing… ${countShapes(latest)} shapes after ${Math.round(msg.seconds)} s`);
           }
         }
@@ -152,8 +160,18 @@ async function colorSVGFromModel(blob, name, seq) {
     return final.svg;
   } catch (err) {
     if (err.name === 'AbortError') return null; // superseded by another image
-    modelNote = `Local model failed (${err.message}), so borders come straight from the image colors`;
+    modelNote = `Local model failed (${err.message}), so borders come from the image colors` + prepNote();
     return null;
+  }
+}
+
+async function decodeImage(blob) {
+  const url = URL.createObjectURL(blob);
+  try {
+    const img = new Image();
+    img.src = url;
+    await img.decode();
+    return img;
   } finally {
     URL.revokeObjectURL(url);
   }
@@ -206,8 +224,7 @@ async function analyze(img, full, name, seq) {
   }
   if (seq !== loadSeq) return null;
   analysis = an;
-  // Show what goes to the model until the model starts drawing.
-  showInOriginal(input);
+  if (an.simplified) setLayer('simplified', input);
   drawOverlay();
   return input;
 }
@@ -248,12 +265,44 @@ async function scoreNote(svg) {
   }
 }
 
-function showInOriginal(drawable) {
-  const maxDim = Math.max(100, Number(els.maxDim.value) || 800);
-  const w = drawable.width, h = drawable.height;
-  const s = Math.min(1, maxDim / Math.max(w, h));
-  els.orig.width = Math.max(1, Math.round(w * s)); els.orig.height = Math.max(1, Math.round(h * s));
-  els.orig.getContext('2d').drawImage(drawable, 0, 0, els.orig.width, els.orig.height);
+// ---------- layers: every stage's picture, viewable in the Original panel and under the fit
+const layers = new Map(); // name -> canvas at the layer's own size
+
+function setLayer(name, drawable) {
+  const w = drawable.naturalWidth || drawable.width, h = drawable.naturalHeight || drawable.height;
+  const c = document.createElement('canvas');
+  c.width = w; c.height = h;
+  const g = c.getContext('2d');
+  g.fillStyle = '#fff'; g.fillRect(0, 0, w, h);
+  g.drawImage(drawable, 0, 0, w, h);
+  layers.set(name, c);
+  refreshLayers();
+}
+
+/** Redraw the Original panel and the layer under the fit from the chosen layers. */
+function refreshLayers() {
+  for (const sel of [els.origLayer, els.underLayer]) {
+    for (const o of sel.options) o.disabled = o.value !== 'none' && !layers.has(o.value);
+    if (sel.selectedOptions[0]?.disabled) sel.value = sel === els.origLayer ? 'original' : 'none';
+  }
+  const view = layers.get(els.origLayer.value) || layers.get('original') || source?.canvas;
+  if (view) {
+    const maxDim = Math.max(100, Number(els.maxDim.value) || 800);
+    const s = Math.min(1, maxDim / Math.max(view.width, view.height));
+    const cw = Math.max(1, Math.round(view.width * s)), ch = Math.max(1, Math.round(view.height * s));
+    if (els.orig.width !== cw || els.orig.height !== ch) { els.orig.width = cw; els.orig.height = ch; }
+    const g = els.orig.getContext('2d');
+    g.fillStyle = '#fff'; g.fillRect(0, 0, cw, ch);
+    g.drawImage(view, 0, 0, cw, ch);
+  }
+  const under = layers.get(els.underLayer.value);
+  els.ghostCanvas.classList.toggle('hidden', !under || !source);
+  if (under && source) {
+    els.ghostCanvas.width = source.canvas.width; els.ghostCanvas.height = source.canvas.height;
+    els.ghostCanvas.getContext('2d').drawImage(under, 0, 0, source.canvas.width, source.canvas.height);
+    els.ghostCanvas.style.opacity = els.underOpacity.value;
+  }
+  drawOverlay();
 }
 
 /** Boxes (and optionally the importance map) over the Original panel. */
@@ -343,8 +392,8 @@ els.overlay.addEventListener('pointerup', () => {
 const countShapes = (svg) => (svg.match(/<(path|rect|circle|ellipse|polygon|polyline|line)\b/g) || []).length;
 
 let previewBusy = false;
-/** Show a partial color SVG in the Original panel while the model is still writing it. */
-async function drawPreview(svg, w, h) {
+/** Show a partial color SVG (the Model SVG layer) while the model is still writing it. */
+async function drawPreview(svg) {
   if (previewBusy) return; // drop frames rather than queue them
   previewBusy = true;
   const url = URL.createObjectURL(new Blob([svg], { type: 'image/svg+xml' }));
@@ -352,14 +401,8 @@ async function drawPreview(svg, w, h) {
     const im = new Image();
     im.src = url;
     await im.decode();
-    const maxDim = Math.max(100, Number(els.maxDim.value) || 800);
-    const s = Math.min(1, maxDim / Math.max(w, h));
-    const cw = Math.max(1, Math.round(w * s)), ch = Math.max(1, Math.round(h * s));
-    if (els.orig.width !== cw || els.orig.height !== ch) { els.orig.width = cw; els.orig.height = ch; }
-    const g = els.orig.getContext('2d');
-    g.fillStyle = '#fff';
-    g.fillRect(0, 0, cw, ch);
-    g.drawImage(im, 0, 0, cw, ch);
+    setLayer('model', im);
+    if (els.origLayer.value !== 'model') { els.origLayer.value = 'model'; refreshLayers(); }
   } catch {
     // a partial that doesn't render; the next one will
   } finally {
@@ -416,11 +459,13 @@ function setSource(drawable, w, h, name, svgText = null) {
   ctx.fillRect(0, 0, cw, ch);
   ctx.drawImage(drawable, 0, 0, cw, ch);
   source = { canvas, name, outW: w, outH: h, drawable, w, h, svgText };
-  for (const c of [els.orig, els.ghostCanvas]) {
-    c.width = cw; c.height = ch;
-    c.getContext('2d').drawImage(canvas, 0, 0);
+  layers.delete('clusters'); layers.delete('borders');
+  if (!layers.has('original')) layers.set('original', canvas);
+  if (colorSVG && svgText === colorSVG) {
+    layers.set('model', canvas);
+    if (els.origLayer.value === 'model') els.origLayer.value = 'original'; // back to the photo once it's done
   }
-  drawOverlay();
+  refreshLayers();
   els.err.width = cw; els.err.height = ch;
   els.err.getContext('2d').clearRect(0, 0, cw, ch);
   els.fit.innerHTML = '';
@@ -432,6 +477,8 @@ function setSource(drawable, w, h, name, svgText = null) {
 
 function makeSample() {
   lastFile = null;
+  layers.clear();
+  analysis = null;
   const c = document.createElement('canvas');
   c.width = 600; c.height = 600;
   const g = c.getContext('2d');
@@ -568,6 +615,10 @@ function onWorkerMessage(e) {
     const T = new Float32Array(m.T), img = new ImageData(canvas.width, canvas.height);
     for (let i = 0; i < T.length; i++) { const v = 255 - 255 * T[i]; img.data.set([v, v, v, 255], i * 4); }
     els.err.getContext('2d').putImageData(img, 0, 0);
+    layers.set('borders', els.err.cloneNode());
+    layers.get('borders').getContext('2d').putImageData(img, 0, 0);
+    if (m.labels) showClusters(new Int32Array(m.labels));
+    refreshLayers();
   }
   if (m.type === 'progress') {
     showSVG(m.svg);
@@ -594,6 +645,37 @@ function onWorkerMessage(e) {
     busy = false;
     setStatus('Something went wrong:\n' + m.msg);
     console.error(m.msg);
+  }
+}
+
+/** The Clusters layer: each region filled with its mean color. Scored against the original. */
+function showClusters(labels) {
+  const { canvas } = source;
+  const W = canvas.width, H = canvas.height;
+  const px = canvas.getContext('2d').getImageData(0, 0, W, H).data;
+  const n = labels.reduce((a, b) => Math.max(a, b), 0) + 1;
+  const sum = new Float64Array(n * 3), cnt = new Uint32Array(n);
+  for (let i = 0; i < labels.length; i++) {
+    const l = labels[i];
+    sum[l * 3] += px[i * 4]; sum[l * 3 + 1] += px[i * 4 + 1]; sum[l * 3 + 2] += px[i * 4 + 2]; cnt[l]++;
+  }
+  const img = new ImageData(W, H);
+  for (let i = 0; i < labels.length; i++) {
+    const l = labels[i], c = cnt[l] || 1;
+    img.data[i * 4] = sum[l * 3] / c; img.data[i * 4 + 1] = sum[l * 3 + 1] / c; img.data[i * 4 + 2] = sum[l * 3 + 2] / c; img.data[i * 4 + 3] = 255;
+  }
+  const c = document.createElement('canvas');
+  c.width = W; c.height = H;
+  c.getContext('2d').putImageData(img, 0, 0);
+  layers.set('clusters', c);
+  // How close the regions are to the original photo.
+  if (analysis && current) {
+    const a = document.createElement('canvas');
+    a.width = analysis.W; a.height = analysis.H;
+    const g = a.getContext('2d', { willReadFrequently: true });
+    g.drawImage(c, 0, 0, analysis.W, analysis.H);
+    const sc = score(analysis.rgba, g.getImageData(0, 0, analysis.W, analysis.H).data, analysis.W, analysis.H, { subject: analysis.subject, maps: analysis.maps });
+    current.note = (current.note ? current.note + '\n' : '') + `Clusters vs original: ${fmtScore(sc)}`;
   }
 }
 
@@ -632,7 +714,7 @@ els.sample.addEventListener('click', makeSample);
 function updateImageType() {
   els.colorOpts.classList.toggle('hidden', els.imageType.value !== 'color');
   drawOverlay();
-  if (els.imageType.value === 'color') checkModel();
+  if (els.imageType.value === 'color' && els.useModel.checked) checkModel();
 }
 function scheduleRerun() {
   clearTimeout(rerunTimer);
@@ -666,7 +748,12 @@ els.w1.addEventListener('change', scheduleRefit);
 els.w2.addEventListener('change', scheduleRefit);
 els.lambda.addEventListener('input', () => { updateLambda(); scheduleRefit(); });
 els.maxDim.addEventListener('change', () => { if (source) setSource(source.drawable, source.w, source.h, source.name, source.svgText); });
-els.ghost.addEventListener('change', () => els.ghostCanvas.classList.toggle('hidden', !els.ghost.checked));
+for (const el of [els.origLayer, els.underLayer]) el.addEventListener('change', refreshLayers);
+els.underOpacity.addEventListener('input', () => { els.ghostCanvas.style.opacity = els.underOpacity.value; });
+els.useModel.addEventListener('change', () => {
+  els.modelOpts.classList.toggle('hidden', !els.useModel.checked);
+  if (els.useModel.checked) checkModel();
+});
 
 function fail(err) { setStatus('Could not read that image. ' + (err?.message || '')); }
 
