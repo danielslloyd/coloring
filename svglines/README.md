@@ -39,6 +39,19 @@ Set **Image type** to **Color image** to draw lines on the borders between color
 3. **Border widths.** Each border is drawn with a width that grows with the color contrast between its two regions, times the size of the smaller region. So big, high-contrast outlines come out bold and small, subtle details thin. The range defaults to 1.5–6 px at 800 px and can be set by hand.
 4. That border drawing is fitted exactly like a line drawing, so Simplicity, the width modes and the error map all apply.
 
+### Before and after the model (`js/analysis.js`, `js/detect.js`)
+
+When a raster goes to the local model, the page first analyzes it at 800 px:
+
+- **Edges at three blur levels.** Edges that survive heavy blur are major outlines; edges that only show unblurred are texture.
+- **Sharpness field.** Local high-frequency energy, which marks in-focus, detailed areas.
+- **Faces and people** (red and blue boxes), found in the page with MediaPipe (WebAssembly, loaded from the CDN on first use; nothing leaves the browser). Small faces are also looked for in zoomed tiles. If the detector can't load, the rest still works.
+- **Subject box** (yellow): the biggest person, else the biggest face grown to head and shoulders, else the area holding most of the sharp detail. Drag it, or its corners, then press **Run model again**.
+
+These combine into an **importance map** (**Show importance map** tints it, red high and blue low). With **Simplify unimportant areas first** on, the image sent to the model is smoothed with an edge-preserving (guided) filter: strongly where importance is low, lightly on faces and the subject. Outlines and gradients stay; texture and noise go. There's no color reduction on purpose: posterizing turns gradients into jagged blobs, which made the model slower and less faithful.
+
+After the model answers, its SVG is rendered and **scored against the original photo**: mean color error in OKLab (ΔE ×100, overall and inside the subject box; about 2 is barely visible, 10 clearly off) and **edge match**, the F1 score of the rendering's major edges against the photo's within 2 px. The status line shows both, and how much the simplification itself changed the input.
+
 ## Files
 
 - `index.html`, `style.css`, `js/main.js`: the test page, with the original, the fit, an error map and an SVG download
@@ -48,6 +61,8 @@ Set **Image type** to **Color image** to draw lines on the borders between color
 - `js/bezier.js`: cubic helpers and Schneider-style curve fitting
 - `js/fitter.js`: the model, soft renderer, gradients, optimizer and structural edits
 - `js/regions.js`: color regions, merging, and the border drawing with contrast × size widths
+- `js/analysis.js`: edge and sharpness maps, importance map, guided-filter simplification, scoring against the original
+- `js/detect.js`: face and person detection with MediaPipe Tasks
 - `server/`: optional local Unlimited-SVG server (Python, NVIDIA GPU)
 - `js/svgimport.js`: SVG import (path parsing, arcs to cubics, shapes, transforms)
 - `js/svg.js`: SVG export, which joins curves into longer paths where they continue smoothly

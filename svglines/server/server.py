@@ -386,8 +386,15 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--port", type=int, default=8790)
     args = ap.parse_args()
+    # Bind before loading the model. On Windows, SO_REUSEADDR lets a second server bind a port
+    # that's already in use, so two copies of the model would load and share requests.
+    ThreadingHTTPServer.allow_reuse_address = sys.platform != "win32"
+    try:
+        server = ThreadingHTTPServer(("127.0.0.1", args.port), Handler)
+    except OSError:
+        sys.exit(f"Port {args.port} is already in use. Is another server.py still running? "
+                 f"Close it, or start this one with --port.")
     threading.Thread(target=load_model, daemon=True).start()
-    server = ThreadingHTTPServer(("127.0.0.1", args.port), Handler)
     print(f"SVGlines model server on http://127.0.0.1:{args.port}", flush=True)
     server.serve_forever()
 
