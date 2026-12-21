@@ -46,7 +46,11 @@ self.onmessage = (e) => {
     if (m.type === 'fit' || m.type === 'import') {
       const pixels = new Uint8ClampedArray(m.data);
       let target, info = {};
-      if (m.opts.imageType === 'color') {
+      if (m.target) {
+        // Color images: the page already turned the border votes into a target.
+        target = { T: new Float32Array(m.target.T), ink: new Uint8Array(m.target.ink), Wt: m.target.Wt ? new Float32Array(m.target.Wt) : null };
+        info = m.info || {};
+      } else if (m.opts.imageType === 'color') {
         post(id, 'stage', { msg: 'Finding color regions…' });
         target = colorTarget(pixels, m.width, m.height, m.opts.color);
         info = { regions: target.regions, borders: target.borders };

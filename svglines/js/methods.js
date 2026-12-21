@@ -9,7 +9,7 @@ import { oklab } from './regions.js';
 const lerp = (a, b, t) => a + (b - a) * t;
 
 /** Gaussian-ish blur of a Float32Array (3 box passes). */
-function blur(src, W, H, sigma) {
+export function blur(src, W, H, sigma) {
   const r = Math.max(0, Math.round(sigma * 0.95));
   if (!r) return Float32Array.from(src);
   let a = Float32Array.from(src), b = new Float32Array(W * H);

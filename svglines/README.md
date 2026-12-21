@@ -32,28 +32,34 @@ The rasterized SVG becomes the target the loss is measured against, so the Simpl
 
 ## Color images
 
-Set **Image type** to **Color image** to draw lines on the borders between colors:
+Set **Image type** to **Color image** to draw lines on a photo or painting. There are two stages, each an ensemble of methods you weight, and every step's picture can be shown as a layer.
 
-1. **Simplify** (optional). See below. One of the simplifiers is **Unlimited-SVG** (off by default): a photo or other raster goes through [Unlimited-SVG](https://huggingface.co/baidu/Unlimited-SVG) on your own GPU, using the small local server in `server/` (see its README). The page checks `http://127.0.0.1:8790` and works the same online or locally. Its drawing is rendered and averaged in with the other checked simplifiers by weight. If the server isn't running, the other simplifiers (or the image itself) are used. A color SVG you drop in is used as-is. **Download color SVG** saves the intermediate.
-2. **Regions** (`js/regions.js`, `js/methods.js`). **Group colors by** is a weighted vote. Each checked method labels every pixel: *Palette* (exact colors, nearest palette color in OKLab), *k-means color + position* (OKLab plus pixel position, so groups stay compact), *SLIC superpixels* (tidy, evenly sized regions), or *Felzenszwalb* (graph segmentation: small regions where there is detail, big ones where it is calm). **Groups** sets the count or scale. Two neighboring pixels end up in different groups only where methods holding at least **Boundary needs this share of the vote** of the total weight put a boundary between them. With one method checked it is used as-is. Tiny slivers fold into their neighbors, and neighboring regions closer than **Merge similar colors** become one.
-3. **Lines from** is a weighted vote too: *Region borders*, *Borders the image agrees with* (drops borders that clustering invented inside smooth gradients), *Canny edges* (thin, connected, width from edge strength), or *XDoG ink drawing* (difference of Gaussians, the most ink-drawing-like). A line is kept where methods holding at least **Line needs this share of the vote** of the weight draw one within a couple of pixels, and it's drawn as the strongest of them. Defaults: SLIC alone for groups; region borders + XDoG at 60% for lines.
-4. **Border widths.** Each border is drawn with a width that grows with the color contrast between its two regions, times the size of the smaller region. So big, high-contrast outlines come out bold and small, subtle details thin. The range defaults to 1.5–6 px at 800 px and can be set by hand.
-5. That border drawing is fitted exactly like a line drawing, so Simplicity, the width modes and the error map all apply.
+### 1. Importance: where detail matters (`js/analysis.js`, `js/detect.js`)
 
-### Analysis, simplification and layers (`js/analysis.js`, `js/methods.js`, `js/detect.js`)
+A heatmap from weighted parts (a 0.1 floor plus each part × its weight, capped at 1):
 
-A color raster is first analyzed at 800 px:
+- **Sharpness (in focus):** local high-frequency energy, which marks in-focus, detailed areas.
+- **Faces** and **People** (red and blue boxes), found in the page with MediaPipe (WebAssembly, loaded from the CDN on first use; nothing leaves the browser). Small faces are also looked for in zoomed tiles.
+- **Subject box** (yellow): the biggest person, else the biggest face grown to head and shoulders, else the area holding most sharp detail. Drag it, or its corners.
 
-- **Edges at three blur levels.** Edges that survive heavy blur are major outlines; edges that only show unblurred are texture.
-- **Sharpness field.** Local high-frequency energy, which marks in-focus, detailed areas.
-- **Faces and people** (red and blue boxes), found in the page with MediaPipe (WebAssembly, loaded from the CDN on first use; nothing leaves the browser). Small faces are also looked for in zoomed tiles. If the detector can't load, the rest still works.
-- **Subject box** (yellow): the biggest person, else the biggest face grown to head and shoulders, else the area holding most of the sharp detail. Drag it, or its corners, then press **Start over with these settings**.
+Hover a part to see it over the image. Importance makes lines matter more in the loss, makes them bolder, and sets how strongly the simplify filters smooth (more where it's low).
 
-These combine into an **importance map** (**Show importance map** tints it, red high and blue low). With **Simplify unimportant areas first** on, the image is smoothed before clustering (the model, if it's on, gets the average of the other filters): strongly where importance is low, lightly on faces and the subject. Each checked filter runs and the results are averaged by weight: *guided* (smooth, fastest, on by default), *Kuwahara* (anisotropic, painterly patches that follow strokes), *mean shift* (pulls pixels to local color modes, flattest), *bilateral, iterated* (classic, predictable), and *Unlimited-SVG* (above). None checked means no simplification. Outlines and gradients stay; texture and noise go. There's no color reduction on purpose: posterizing turns gradients into jagged blobs, which made the model slower and less faithful.
+### 2. Borders: where lines go (`js/borders.js`, `js/methods.js`, `js/regions.js`)
 
-The clusters (and the model's SVG, if used) are **scored against the original photo**: mean color error in OKLab (ΔE ×100, overall and inside the subject box; about 2 is barely visible, 10 clearly off) and **edge match**, the F1 score of the rendering's major edges against the photo's within 2 px. The status line shows both, and how much the simplification itself changed the input.
+A list of method copies. **Add** a method, click its name for its settings, ⧉ to copy it with different settings, ✕ to remove it, and set its weight. Hovering a copy shows its trace in red. Each copy draws its own lines (its **trace**, 0..1 per pixel):
 
-The **Original** panel's picker shows any stage: original, simplified, model SVG, clusters (each region in its mean color) or the border target. The **Fit** panel can be drawn **over** any of those, with an opacity slider, so the lines can always be checked against the real photo.
+- Region methods label pixels and trace the borders between regions, each border as strong as the color contrast across it (differences under ~6 ΔE count for nothing): *Palette*, *k-means color + position*, *SLIC superpixels*, *Felzenszwalb*, the simplify filters *Guided*, *Kuwahara*, *Mean shift* and *Bilateral* (the image smoothed more where importance is low, then its flattened colors), and *Unlimited-SVG* (its drawing, on your own GPU through `server/`, off by default). *Only where the image has an edge* drops borders on a weak image gradient.
+- Edge methods draw lines directly: *Canny*, *XDoG*, and *Multi-scale edges* (major outlines that survive heavy blur).
+
+### 3. From traces to the fit (`js/target.js`, `js/fitter.js`)
+
+All traces are added by weight on one canvas and blurred by **Line position tolerance**, so when methods put the same line a pixel or two apart, the line between them satisfies both. The ridge of that sum (above **Ignore traces fainter than**) is thinned to a centerline, and the target is that centerline drawn at a width from contrast × importance (between the thin and bold border widths). Thickness never comes from the traces, so there's no reason to stack strokes to fill a band.
+
+The fitter's loss weights each pixel: along a line, missing it costs the summed weight of the methods that drew it × **Loss weight per unit** × importance; extra ink where nothing was drawn costs 1. A line only a few, low-weight methods drew is cheap to leave out, so the fitter drops it when a stroke costs more (the Simplicity slider) than the line is worth.
+
+### Layers
+
+The **Layer** picker on the left and the **Fit over** picker show any step: the original, each importance part and the heatmap, each copy's trace and regions, all traces by weight, the loss weight and the fit target.
 
 ## Brush editor
 
@@ -80,7 +86,9 @@ Drawn and moved curves are **locked** (shown in purple): re-fits never move, mer
 - `js/fitter.js`: the model, soft renderer, gradients, optimizer and structural edits
 - `js/regions.js`: color regions, merging, and the border drawing with contrast × size widths
 - `js/analysis.js`: edge and sharpness maps, importance map, guided-filter simplification, scoring against the original
-- `js/methods.js`: alternative stages: Kuwahara, mean shift and bilateral filters; k-means, SLIC and Felzenszwalb clustering; Canny and XDoG edges
+- `js/methods.js`: Kuwahara, mean shift and bilateral filters; k-means, SLIC and Felzenszwalb clustering; Canny and XDoG edges
+- `js/borders.js`, `js/bordersui.js`: border method copies, their traces, and the list in the page
+- `js/target.js`: traces to the fit target (centerline, widths, loss weights)
 - `js/detect.js`: face and person detection with MediaPipe Tasks
 - `server/`: optional local Unlimited-SVG server (Python, NVIDIA GPU)
 - `js/svgimport.js`: SVG import (path parsing, arcs to cubics, shapes, transforms)

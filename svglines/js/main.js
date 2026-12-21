@@ -1,7 +1,9 @@
 // UI for the raster-to-SVG fitter.
 import { importSVG, svgSize, withSize } from './svgimport.js';
-import { imageMaps, importanceMap, autoSubject, resample, simplify, score } from './analysis.js';
-import { kuwahara, meanShift, bilateral } from './methods.js';
+import { imageMaps, importanceParts, combineImportance, IMPORTANCE_PARTS, autoSubject, resample, score } from './analysis.js';
+import { BorderEngine, METHODS, DEFAULT_INSTANCES, describe, mapImage } from './borders.js';
+import { bordersUI, loadInstances } from './bordersui.js';
+import { voteTarget } from './target.js';
 import { detect } from './detect.js';
 import { Editor } from './editor.js';
 import { toSVG } from './svg.js';
@@ -11,13 +13,13 @@ const els = {
   file: $('file'), drop: $('drop'), sample: $('sample'), run: $('run'), download: $('download'),
   status: $('status'), orig: $('orig'), err: $('err'), fit: $('fit'), ghostCanvas: $('ghostCanvas'),
   origLayer: $('origLayer'), underLayer: $('underLayer'), underOpacity: $('underOpacity'),
-  useModel: $('useModel'), modelOpts: $('modelOpts'),
+  modelOpts: $('modelOpts'), borderList: $('borderList'), addMethod: $('addMethod'), addBtn: $('addBtn'),
   widthMode: $('widthMode'), widthInputs: $('widthInputs'), w1: $('w1'), w2: $('w2'),
   lambda: $('lambda'), lambdaOut: $('lambdaOut'), effort: $('effort'), maxDim: $('maxDim'), invert: $('invert'),
-  imageType: $('imageType'), colorOpts: $('colorOpts'), merge: $('merge'), mergeOut: $('mergeOut'),
+  imageType: $('imageType'), colorOpts: $('colorOpts'),
   bwMin: $('bwMin'), bwMax: $('bwMax'), modelStatus: $('modelStatus'), serverUrl: $('serverUrl'), temp: $('temp'),
   downloadColor: $('downloadColor'), stopModel: $('stopModel'),
-  overlay: $('origOverlay'), clusterCount: $('clusterCount'), groupAgree: $('groupAgree'), lineAgree: $('lineAgree'), simplifyStrength: $('simplifyStrength'),
+  overlay: $('origOverlay'), boost: $('boost'), boostOut: $('boostOut'), tolerance: $('tolerance'), tolOut: $('tolOut'), floor: $('floor'), floorOut: $('floorOut'), importanceList: $('importanceList'),
   detectOn: $('detectOn'), showImportance: $('showImportance'), rerunModel: $('rerunModel'),
 };
 
@@ -75,37 +77,16 @@ async function loadImageFile(blob, name) {
     const input = await analyze(img, full, name, seq);
     if (!input) return; // another image was loaded meanwhile
     modelNote = prepNote().replace(/^\n/, '');
-    if (els.useModel.checked && ensembleWeight('ensSimplify', 'model') > 0) {
+    engineModel = null;
+    if (modelWanted()) {
+      // Unlimited-SVG is one of the border methods: its drawing gets traced like the others.
       const svg = await colorSVGFromModel(input, img, name);
       if (seq !== loadSeq) return;
       if (svg) {
         colorSVG = svg;
-        // The model is one of the simplifiers: its drawing joins the others' average by weight.
-        const { acc, wsum, sw, sh } = analysis.simp;
-        const drawn = await decodeImage(new Blob([withSize(svg, sw, sh)], { type: 'image/svg+xml' }));
+        engineModel = await decodeImage(new Blob([withSize(svg, full.width, full.height)], { type: 'image/svg+xml' }));
         if (seq !== loadSeq) return;
-        const c = document.createElement('canvas');
-        c.width = sw; c.height = sh;
-        const cg = c.getContext('2d', { willReadFrequently: true });
-        cg.fillStyle = '#fff'; cg.fillRect(0, 0, sw, sh);
-        cg.drawImage(drawn, 0, 0, sw, sh);
-        const px = cg.getImageData(0, 0, sw, sh).data;
-        const wm = ensembleWeight('ensSimplify', 'model');
-        const all = Float32Array.from(acc);
-        for (let i = 0; i < all.length; i++) all[i] += px[i] * wm;
-        const blended = blendCanvas(all, wsum + wm, sw, sh);
-        analysis.simp.labels.push('Unlimited-SVG');
-        analysis.simplified = true;
-        analysis.inputScore = scoreCanvas(analysis, blended);
-        setLayer('simplified', blended);
-        modelNote += '\nSimplified blend' + (wsum ? ` (${analysis.simp.labels.join(' + ')})` : '') + ` vs original: ${fmtScore(analysis.inputScore)}`;
-        const b = await new Promise((r) => blended.toBlob(r, 'image/png'));
-        return loadImageFile2(b, name, false);
       }
-    }
-    if (analysis?.simplified) {
-      const b = await new Promise((r) => input.toBlob(r, 'image/png'));
-      return loadImageFile2(b, name, false);
     }
   }
   return loadImageFile2(blob, name, isSVG);
@@ -201,8 +182,8 @@ async function decodeImage(blob) {
 }
 
 /**
- * Analyze the image (edges, sharpness, faces, people, subject), and return the canvas to send to
- * the model: simplified where importance is low, when that option is on.
+ * Importance stage: edges, sharpness, faces, people and the subject box, combined into an
+ * importance map. Returns the full-size canvas (for the model), or null if superseded.
  */
 async function analyze(img, full, name, seq) {
   const s = Math.min(1, ANALYSIS_SIZE / Math.max(img.naturalWidth, img.naturalHeight));
@@ -223,86 +204,25 @@ async function analyze(img, full, name, seq) {
   const maps = imageMaps(rgba, W, H);
   const an = { W, H, rgba, maps, faces: found.faces, people: found.people, detectError: found.error, name };
   an.subject = userSubject?.box || autoSubject(maps, W, H, found);
-  an.importance = importanceMap(maps, W, H, an);
+  an.parts = importanceParts(maps, W, H, an);
+  an.importance = combineImportance(an.parts, importanceWeights(), W, H);
   els.rerunModel.classList.remove('hidden');
-  let input = full;
-  an.simplified = false;
-  // Simplification ensemble: every checked filter runs at the size it will be used at (the
-  // fit's working size, or 1024 px for the model) and the results are averaged by weight.
-  // The model, when it's on, joins the average later (see loadImageFile).
-  const filters = ensemble('ensSimplify').filter((f) => f.m !== 'model');
-  const modelW = els.useModel.checked ? ensembleWeight('ensSimplify', 'model') : 0;
-  if (filters.length || modelW) {
-    const cap = modelW ? 1024 : Math.max(100, Number(els.maxDim.value) || 800);
-    const s = Math.min(1, cap / Math.max(full.width, full.height));
-    let src = full;
-    if (s < 1) {
-      src = document.createElement('canvas');
-      src.width = Math.round(full.width * s); src.height = Math.round(full.height * s);
-      src.getContext('2d').drawImage(full, 0, 0, src.width, src.height);
-    }
-    const sw = src.width, sh = src.height;
-    const id = src.getContext('2d', { willReadFrequently: true }).getImageData(0, 0, sw, sh);
-    const imp = resample(an.importance, W, H, sw, sh);
-    const strength = Number(els.simplifyStrength.value);
-    const t = new Float32Array(sw * sh);
-    for (let i = 0; i < t.length; i++) t[i] = strength * (1 - imp[i]);
-    const acc = new Float32Array(sw * sh * 4);
-    let wsum = 0;
-    const t0 = performance.now();
-    for (const f of filters) {
-      setStatus(`${name}: simplifying (${f.label})…`);
-      await new Promise(requestAnimationFrame);
-      if (seq !== loadSeq) return null;
-      const out = f.m === 'guided' ? simplify(id.data, sw, sh, imp, strength) :
-        f.m === 'kuwahara' ? kuwahara(id.data, sw, sh, t) :
-        f.m === 'bilateral' ? bilateral(id.data, sw, sh, t) : meanShift(id.data, sw, sh, t);
-      for (let i = 0; i < acc.length; i++) acc[i] += out[i] * f.w;
-      wsum += f.w;
-    }
-    an.simp = { acc, wsum, sw, sh, src, labels: filters.map((f) => f.label) };
-    an.simplifyMs = Math.round(performance.now() - t0);
-    input = wsum ? blendCanvas(acc, wsum, sw, sh) : src;
-    an.simplified = wsum > 0;
-    if (an.simplified) an.inputScore = scoreCanvas(an, input);
-  }
+  const input = full;
   if (seq !== loadSeq) return null;
   analysis = an;
-  if (an.simplified) setLayer('simplified', input);
-  drawOverlay();
+  // The importance stage's own pictures, as layers.
+  for (const [k] of IMPORTANCE_PARTS) layers.set('imp:' + k, mapCanvas(an.parts[k], W, H, 1));
+  layers.set('importance', mapCanvas(an.importance, W, H, 1));
+  refreshLayers();
   return input;
 }
 
-/** An averaged RGBA sum as a canvas. */
-function blendCanvas(acc, wsum, w, h) {
-  const px = new Uint8ClampedArray(w * h * 4);
-  for (let i = 0; i < px.length; i++) px[i] = acc[i] / wsum;
-  for (let i = 3; i < px.length; i += 4) px[i] = 255;
+/** A map (0..1, or scaled to its max) as a grayscale canvas, dark = high. */
+function mapCanvas(map, W, H, max = 0) {
   const c = document.createElement('canvas');
-  c.width = w; c.height = h;
-  c.getContext('2d').putImageData(new ImageData(px, w, h), 0, 0);
+  c.width = W; c.height = H;
+  c.getContext('2d').putImageData(mapImage(map, W, H, max), 0, 0);
   return c;
-}
-
-/** Score a canvas against the original at the analysis size. */
-function scoreCanvas(an, canvas) {
-  const small = document.createElement('canvas');
-  small.width = an.W; small.height = an.H;
-  const sg = small.getContext('2d', { willReadFrequently: true });
-  sg.drawImage(canvas, 0, 0, an.W, an.H);
-  return score(an.rgba, sg.getImageData(0, 0, an.W, an.H).data, an.W, an.H, { subject: an.subject, maps: an.maps });
-}
-
-/** Checked methods of an ensemble with weight above 0: [{m, w, label}]. */
-function ensemble(id) {
-  return [...document.querySelectorAll(`#${id} input[type=checkbox][data-m]`)]
-    .filter((c) => c.checked)
-    .map((c) => ({ m: c.dataset.m, w: ensembleWeight(id, c.dataset.m), label: c.parentElement.textContent.trim() }))
-    .filter((f) => f.w > 0);
-}
-
-function ensembleWeight(id, m) {
-  return Number(document.querySelector(`#${id} input[data-w="${m}"]`)?.value) || 0;
 }
 
 function prepNote() {
@@ -310,7 +230,6 @@ function prepNote() {
   const parts = [];
   if (analysis.faces.length || analysis.people.length) parts.push(`${analysis.faces.length} face${analysis.faces.length === 1 ? '' : 's'}, ${analysis.people.length} ${analysis.people.length === 1 ? 'person' : 'people'} found`);
   else if (analysis.detectError) parts.push('face detection unavailable');
-  if (analysis.simplified) parts.push(`simplified by ${analysis.simp.labels.join(' + ')} in ${(analysis.simplifyMs / 1000).toFixed(1)} s (changes the picture by ${fmtScore(analysis.inputScore)})`);
   return parts.length ? '\n' + parts.join('; ') : '';
 }
 
@@ -355,12 +274,45 @@ function setLayer(name, drawable) {
   refreshLayers();
 }
 
+const LAYER_NAMES = [
+  ['original', 'Original'],
+  ...IMPORTANCE_PARTS.map(([k, label]) => ['imp:' + k, 'Importance: ' + label]),
+  ['importance', 'Importance: heatmap'],
+  ['model', 'Unlimited-SVG drawing'],
+  ['votes', 'Borders: all traces by weight'],
+  ['weight', 'Fit: loss weight'],
+  ['target', 'Fit: target'],
+  ['borders', 'Fit: target'],
+  ['clusters', 'Clusters'],
+  ['simplified', 'Simplified'],
+];
+
+/** Label for a layer name, including per-instance traces and regions. */
+function layerLabel(name) {
+  const [kind, id] = name.split(':');
+  if (id && kind !== 'imp') {
+    const inst = instances.find((i) => i.id === id);
+    return inst ? `${kind === 'trace' ? 'Trace' : 'Regions'}: ${describe(inst)}` : null;
+  }
+  return LAYER_NAMES.find(([k]) => k === name)?.[1] || null;
+}
+
+/** Rebuild a layer picker from the layers that exist, keeping its choice when it still exists. */
+function fillLayerSelect(sel, withNone) {
+  const keep = sel.value;
+  const order = [...LAYER_NAMES.map(([k]) => k), ...instances.flatMap((i) => ['trace:' + i.id, 'regions:' + i.id])];
+  const names = order.filter((k, i) => layers.has(k) && order.indexOf(k) === i && layerLabel(k));
+  const opts = (withNone ? [['none', 'nothing']] : []).concat(names.map((k) => [k, layerLabel(k)]));
+  if (sel.options.length !== opts.length || opts.some(([v, t], i) => sel.options[i].value !== v || sel.options[i].textContent !== t)) {
+    sel.replaceChildren(...opts.map(([v, t]) => { const o = document.createElement('option'); o.value = v; o.textContent = t; return o; }));
+  }
+  sel.value = opts.some(([v]) => v === keep) ? keep : opts[0]?.[0] ?? '';
+}
+
 /** Redraw the Original panel and the layer under the fit from the chosen layers. */
 function refreshLayers() {
-  for (const sel of [els.origLayer, els.underLayer]) {
-    for (const o of sel.options) o.disabled = o.value !== 'none' && !layers.has(o.value);
-    if (sel.selectedOptions[0]?.disabled) sel.value = sel === els.origLayer ? 'original' : 'none';
-  }
+  fillLayerSelect(els.origLayer, false);
+  fillLayerSelect(els.underLayer, true);
   const view = layers.get(els.origLayer.value) || layers.get('original') || source?.canvas;
   if (view) {
     const maxDim = Math.max(100, Number(els.maxDim.value) || 800);
@@ -370,6 +322,12 @@ function refreshLayers() {
     const g = els.orig.getContext('2d');
     g.fillStyle = '#fff'; g.fillRect(0, 0, cw, ch);
     g.drawImage(view, 0, 0, cw, ch);
+    // Hovering a border method shows its trace in red over the faded view.
+    const tr = hovered && layers.get(hovered.layer || 'trace:' + hovered.id);
+    if (tr) {
+      g.fillStyle = 'rgba(255,255,255,0.7)'; g.fillRect(0, 0, cw, ch);
+      g.drawImage(redOf(tr), 0, 0, cw, ch);
+    }
   }
   const under = layers.get(els.underLayer.value);
   els.ghostCanvas.classList.toggle('hidden', !under || !source);
@@ -379,6 +337,23 @@ function refreshLayers() {
     els.ghostCanvas.style.opacity = els.underOpacity.value;
   }
   drawOverlay();
+}
+
+const redCache = new WeakMap();
+/** A grayscale map canvas (dark = high) as red ink on transparent. */
+function redOf(c) {
+  let r = redCache.get(c);
+  if (r) return r;
+  const src = c.getContext('2d').getImageData(0, 0, c.width, c.height);
+  const out = new ImageData(c.width, c.height);
+  for (let i = 0; i < src.data.length; i += 4) {
+    out.data[i] = 220; out.data[i + 1] = 30; out.data[i + 2] = 30; out.data[i + 3] = 255 - src.data[i];
+  }
+  r = document.createElement('canvas');
+  r.width = c.width; r.height = c.height;
+  r.getContext('2d').putImageData(out, 0, 0);
+  redCache.set(c, r);
+  return r;
 }
 
 /** Boxes (and optionally the importance map) over the Original panel. */
@@ -460,9 +435,9 @@ els.overlay.addEventListener('pointerup', () => {
   if (!drag) return;
   drag = null;
   userSubject = { name: analysis.name, box: { ...analysis.subject } };
-  analysis.importance = importanceMap(analysis.maps, analysis.W, analysis.H, analysis);
-  drawOverlay();
-  setStatus('Subject box moved. Press "Run model again" to use it.');
+  analysis.parts = importanceParts(analysis.maps, analysis.W, analysis.H, analysis);
+  recombineImportance();
+  setStatus('Subject box moved: re-fitting with the new importance…');
 });
 
 const countShapes = (svg) => (svg.match(/<(path|rect|circle|ellipse|polygon|polyline|line)\b/g) || []).length;
@@ -537,10 +512,8 @@ function setSource(drawable, w, h, name, svgText = null) {
   source = { canvas, name, outW: w, outH: h, drawable, w, h, svgText };
   layers.delete('clusters'); layers.delete('borders');
   if (!layers.has('original')) layers.set('original', canvas);
-  if (colorSVG && svgText === colorSVG) {
-    layers.set('model', canvas);
-    if (els.origLayer.value === 'model') els.origLayer.value = 'original'; // back to the photo once it's done
-  }
+  if (colorSVG && svgText === colorSVG) layers.set('model', canvas);
+  if (els.origLayer.value === 'model') els.origLayer.value = 'original'; // back to the photo once the model is done
   refreshLayers();
   els.err.width = cw; els.err.height = ch;
   els.err.getContext('2d').clearRect(0, 0, cw, ch);
@@ -612,14 +585,11 @@ function options() {
     invert: els.invert.checked,
     imageType: els.imageType.value,
     color: {
-      mergeDelta: Number(els.merge.value),
+      boost: Number(els.boost.value),
+      tolerance: Number(els.tolerance.value),
+      floor: Number(els.floor.value),
       minWidth: Number(els.bwMin.value) > 0 ? Number(els.bwMin.value) : undefined,
       maxWidth: Number(els.bwMax.value) > 0 ? Number(els.bwMax.value) : undefined,
-      groups: ensemble('ensGroups').map(({ m, w }) => ({ m, w })),
-      groupAgree: Number(els.groupAgree.value),
-      k: Number(els.clusterCount.value) || 16,
-      lines: ensemble('ensLines').map(({ m, w }) => ({ m, w })),
-      lineAgree: Number(els.lineAgree.value),
     },
   };
 }
@@ -633,10 +603,23 @@ function freshWorker() {
 }
 
 /** Start over from the source: exact import for stroked SVGs, otherwise trace and fit the raster. */
-function run() {
+let runSeq = 0;
+async function run() {
   if (!source) return;
-  freshWorker();
+  const mySeq = ++runSeq;
   const { canvas } = source;
+  let built = null;
+  if (els.imageType.value === 'color' && !source.svgText) {
+    try {
+      built = await bordersTarget(canvas);
+    } catch (err) {
+      setStatus('Something went wrong tracing borders:\n' + err.message);
+      console.error(err);
+      return;
+    }
+    if (mySeq !== runSeq) return; // settings changed again meanwhile
+  }
+  freshWorker();
   const img = canvas.getContext('2d').getImageData(0, 0, canvas.width, canvas.height);
   const msg = {
     id: ++jobId, width: canvas.width, height: canvas.height, data: img.data.buffer,
@@ -660,12 +643,137 @@ function run() {
   }
   msg.type ??= 'fit';
   if (els.imageType.value === 'color') note = modelNote || (source.svgText ? 'Borders from the SVG\'s colors' : '');
+  const transfer = [img.data.buffer];
+  if (built) {
+    msg.target = built.target;
+    transfer.push(built.target.T, built.target.ink, built.target.Wt);
+    note = [note, built.note].filter(Boolean).join('\n');
+  }
   current = { id: msg.id, t0: msg.t0, note, kind: msg.type };
-  els.downloadColor.classList.toggle('hidden', !(source.svgText && els.imageType.value === 'color'));
+  els.downloadColor.classList.toggle('hidden', !((source.svgText || colorSVG) && els.imageType.value === 'color'));
   busy = true;
   els.download.disabled = true;
   setStatus(msg.type === 'import' ? 'Importing…' : 'Fitting…');
-  worker.postMessage(msg, [img.data.buffer]);
+  worker.postMessage(msg, transfer);
+}
+
+// ---------- borders: method instances, their traces, votes and the fit target ----------
+const engine = new BorderEngine();
+let engineModel = null; // the Unlimited-SVG drawing (decoded image), when a model instance ran
+const instances = loadInstances(DEFAULT_INSTANCES);
+const modelWanted = () => instances.some((i) => i.on && i.method === 'model' && i.weight > 0);
+let hovered = null;
+const bui = bordersUI(els.borderList, instances, {
+  onChange() { updateModelOpts(); scheduleRerun(); },
+  onHover(inst) { hovered = inst; refreshLayers(); },
+});
+for (const [k, m] of Object.entries(METHODS)) {
+  const o = document.createElement('option');
+  o.value = k; o.textContent = m.label;
+  els.addMethod.append(o);
+}
+els.addBtn.addEventListener('click', () => bui.add(els.addMethod.value));
+
+// ---------- importance ensemble: parts weighted into one heatmap ----------
+const IMP_STORE = 'svglines.importance.v1';
+const impState = (() => {
+  const d = Object.fromEntries(IMPORTANCE_PARTS.map(([k, , w]) => [k, { on: true, w }]));
+  try { Object.assign(d, JSON.parse(localStorage.getItem(IMP_STORE)) || {}); } catch { /* defaults */ }
+  return d;
+})();
+function importanceWeights() {
+  return Object.fromEntries(Object.entries(impState).map(([k, v]) => [k, v.on ? v.w : 0]));
+}
+function recombineImportance() {
+  try { localStorage.setItem(IMP_STORE, JSON.stringify(impState)); } catch { /* private mode */ }
+  if (!analysis) return;
+  analysis.importance = combineImportance(analysis.parts, importanceWeights(), analysis.W, analysis.H);
+  for (const [k] of IMPORTANCE_PARTS) layers.set('imp:' + k, mapCanvas(analysis.parts[k], analysis.W, analysis.H, 1));
+  layers.set('importance', mapCanvas(analysis.importance, analysis.W, analysis.H, 1));
+  engine.srcCanvas = null; // simplify filters and the loss weights depend on importance
+  refreshLayers();
+  drawOverlay();
+  scheduleRerun();
+}
+for (const [k, label] of IMPORTANCE_PARTS) {
+  const st = impState[k];
+  const r = document.createElement('div'); r.className = 'bRow' + (st.on ? '' : ' off');
+  const top = document.createElement('div'); top.className = 'bTop';
+  const on = document.createElement('input'); on.type = 'checkbox'; on.checked = st.on;
+  const name = document.createElement('span'); name.className = 'bName'; name.textContent = label;
+  const w = document.createElement('input'); w.type = 'range'; w.min = 0; w.max = 2; w.step = 0.05; w.value = st.w; w.title = 'Weight';
+  const out = document.createElement('output'); out.className = 'bWeight'; out.textContent = Number(st.w).toFixed(2);
+  on.onchange = () => { st.on = on.checked; r.classList.toggle('off', !st.on); recombineImportance(); };
+  w.oninput = () => { out.textContent = Number(w.value).toFixed(2); };
+  w.onchange = () => { st.w = Number(w.value); recombineImportance(); };
+  top.append(on, name, w, out);
+  r.append(top);
+  r.onmouseenter = () => { hovered = { layer: 'imp:' + k }; refreshLayers(); };
+  r.onmouseleave = () => { hovered = null; refreshLayers(); };
+  els.importanceList.append(r);
+}
+
+function updateModelOpts() {
+  const has = instances.some((i) => i.method === 'model');
+  els.modelOpts.classList.toggle('hidden', !has);
+  if (has && els.imageType.value === 'color') checkModel();
+}
+
+const nextFrame = () => new Promise((r) => requestAnimationFrame(() => setTimeout(r)));
+
+/** Trace every instance that's on, add the votes up and turn them into the fit target. */
+async function bordersTarget(canvas) {
+  const W = canvas.width, H = canvas.height;
+  if (engine.srcCanvas !== canvas) {
+    const rgba = canvas.getContext('2d', { willReadFrequently: true }).getImageData(0, 0, W, H).data;
+    const imp = analysis ? resample(analysis.importance, analysis.W, analysis.H, W, H) : null;
+    engine.reset(rgba, W, H, imp);
+    engine.srcCanvas = canvas;
+  }
+  if (engineModel && !engine.model) {
+    const c = document.createElement('canvas');
+    c.width = W; c.height = H;
+    const g = c.getContext('2d', { willReadFrequently: true });
+    g.fillStyle = '#fff'; g.fillRect(0, 0, W, H);
+    g.drawImage(engineModel, 0, 0, W, H);
+    engine.setModel(g.getImageData(0, 0, W, H).data);
+  }
+  const lines = [];
+  for (const inst of instances) {
+    const use = inst.on && inst.weight > 0;
+    const cached = engine.traces.has(BorderEngine.key(inst));
+    if (!use && !cached) continue;
+    if (!cached) { setStatus(`Tracing borders: ${describe(inst)}…`); await nextFrame(); }
+    const t = engine.trace(inst);
+    layers.set('trace:' + inst.id, mapCanvas(t.trace, W, H, 1));
+    if (t.labels) layers.set('regions:' + inst.id, regionsCanvas(t.labels, t.colors, W, H));
+    if (use) lines.push(`${describe(inst)} ×${inst.weight}: ` + (t.missing ? 'no model drawing' : (t.regions ? `${t.regions} regions, ` : '') + `${(t.ms / 1000).toFixed(1)} s`));
+  }
+  const votes = engine.votes(instances);
+  const o = options().color;
+  const tgt = voteTarget(votes, engine.rgba, W, H, { importance: engine.importance, minWidth: o.minWidth, maxWidth: o.maxWidth, boost: o.boost, tolerance: o.tolerance, floor: o.floor });
+  layers.set('votes', mapCanvas(tgt.conf, W, H));
+  layers.set('weight', mapCanvas(tgt.Wt, W, H));
+  layers.set('target', mapCanvas(tgt.T, W, H, 1));
+  for (const k of [...layers.keys()]) {
+    const [kind, id] = k.split(':');
+    if (id && kind !== 'imp' && !instances.some((i) => i.id === id)) layers.delete(k);
+  }
+  refreshLayers();
+  return { target: { T: tgt.T.buffer, ink: tgt.ink.buffer, Wt: tgt.Wt.buffer }, note: lines.join('\n') };
+}
+
+/** Each region in its mean color from the original. */
+function regionsCanvas(labels, colors, W, H) {
+  const img = new ImageData(W, H);
+  for (let i = 0; i < labels.length; i++) {
+    const c = colors[labels[i]];
+    img.data[i * 4] = c[0]; img.data[i * 4 + 1] = c[1]; img.data[i * 4 + 2] = c[2]; img.data[i * 4 + 3] = 255;
+  }
+  const cv = document.createElement('canvas');
+  cv.width = W; cv.height = H;
+  cv.getContext('2d').putImageData(img, 0, 0);
+  return cv;
 }
 
 let current = null; // { id, t0, note, kind }
@@ -728,7 +836,6 @@ function onWorkerMessage(e) {
     els.err.getContext('2d').putImageData(img, 0, 0);
     layers.set('borders', els.err.cloneNode());
     layers.get('borders').getContext('2d').putImageData(img, 0, 0);
-    if (m.labels) showClusters(new Int32Array(m.labels));
     refreshLayers();
   }
   if (m.type === 'progress') {
@@ -758,37 +865,6 @@ function onWorkerMessage(e) {
     busy = false;
     setStatus('Something went wrong:\n' + m.msg);
     console.error(m.msg);
-  }
-}
-
-/** The Clusters layer: each region filled with its mean color. Scored against the original. */
-function showClusters(labels) {
-  const { canvas } = source;
-  const W = canvas.width, H = canvas.height;
-  const px = canvas.getContext('2d').getImageData(0, 0, W, H).data;
-  const n = labels.reduce((a, b) => Math.max(a, b), 0) + 1;
-  const sum = new Float64Array(n * 3), cnt = new Uint32Array(n);
-  for (let i = 0; i < labels.length; i++) {
-    const l = labels[i];
-    sum[l * 3] += px[i * 4]; sum[l * 3 + 1] += px[i * 4 + 1]; sum[l * 3 + 2] += px[i * 4 + 2]; cnt[l]++;
-  }
-  const img = new ImageData(W, H);
-  for (let i = 0; i < labels.length; i++) {
-    const l = labels[i], c = cnt[l] || 1;
-    img.data[i * 4] = sum[l * 3] / c; img.data[i * 4 + 1] = sum[l * 3 + 1] / c; img.data[i * 4 + 2] = sum[l * 3 + 2] / c; img.data[i * 4 + 3] = 255;
-  }
-  const c = document.createElement('canvas');
-  c.width = W; c.height = H;
-  c.getContext('2d').putImageData(img, 0, 0);
-  layers.set('clusters', c);
-  // How close the regions are to the original photo.
-  if (analysis && current) {
-    const a = document.createElement('canvas');
-    a.width = analysis.W; a.height = analysis.H;
-    const g = a.getContext('2d', { willReadFrequently: true });
-    g.drawImage(c, 0, 0, analysis.W, analysis.H);
-    const sc = score(analysis.rgba, g.getImageData(0, 0, analysis.W, analysis.H).data, analysis.W, analysis.H, { subject: analysis.subject, maps: analysis.maps });
-    current.note = (current.note ? current.note + '\n' : '') + `Clusters vs original: ${fmtScore(sc)}`;
   }
 }
 
@@ -827,7 +903,7 @@ els.sample.addEventListener('click', makeSample);
 function updateImageType() {
   els.colorOpts.classList.toggle('hidden', els.imageType.value !== 'color');
   drawOverlay();
-  if (els.imageType.value === 'color' && els.useModel.checked) checkModel();
+  updateModelOpts();
 }
 function scheduleRerun() {
   clearTimeout(rerunTimer);
@@ -839,15 +915,12 @@ els.imageType.addEventListener('change', () => {
   if (lastFile && source?.name === lastFile.name) loadImageFile(lastFile.blob, lastFile.name).catch(fail);
   else scheduleRerun();
 });
-els.merge.addEventListener('input', () => { els.mergeOut.textContent = els.merge.value; scheduleRerun(); });
-// Groups and lines re-run the fit; simplification starts over from the file.
-for (const id of ['ensGroups', 'ensLines']) $(id).addEventListener('change', scheduleRerun);
-for (const el of [els.clusterCount, els.groupAgree, els.lineAgree]) el.addEventListener('change', scheduleRerun);
-for (const el of [$('ensSimplify'), els.simplifyStrength]) el.addEventListener('change', (e) => {
-  if (e.target === els.useModel || e.target.closest?.('#modelOpts')) return;
-  if (lastFile) loadImageFile(lastFile.blob, lastFile.name);
-});
 els.bwMin.addEventListener('change', scheduleRerun);
+{
+  const show = () => { els.boostOut.textContent = `×${els.boost.value}`; els.tolOut.textContent = `${els.tolerance.value} px`; els.floorOut.textContent = els.floor.value; };
+  show();
+  for (const r of [els.boost, els.tolerance, els.floor]) { r.addEventListener('input', show); r.addEventListener('change', scheduleRerun); }
+}
 els.bwMax.addEventListener('change', scheduleRerun);
 els.serverUrl.addEventListener('change', checkModel);
 els.showImportance.addEventListener('change', drawOverlay);
@@ -870,14 +943,10 @@ els.lambda.addEventListener('input', () => { updateLambda(); scheduleRefit(); })
 els.maxDim.addEventListener('change', () => { if (source) setSource(source.drawable, source.w, source.h, source.name, source.svgText); });
 for (const el of [els.origLayer, els.underLayer]) el.addEventListener('change', refreshLayers);
 els.underOpacity.addEventListener('input', () => { els.ghostCanvas.style.opacity = els.underOpacity.value; });
-els.useModel.addEventListener('change', () => {
-  els.modelOpts.classList.toggle('hidden', !els.useModel.checked);
-  if (els.useModel.checked) checkModel();
-});
 
 function fail(err) { setStatus('Could not read that image. ' + (err?.message || '')); }
 
 updateWidthInputs();
 updateLambda();
 updateImageType();
-els.mergeOut.textContent = els.merge.value;
+

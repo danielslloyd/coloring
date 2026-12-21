@@ -124,6 +124,42 @@ export function importanceMap(maps, W, H, { faces = [], people = [], subject = n
 }
 
 /**
+ * The importance ensemble's parts, each a 0..1 map: sharpness (in-focus detail), faces,
+ * people and the subject box (boxes painted and softened).
+ */
+export function importanceParts(maps, W, H, { faces = [], people = [], subject = null } = {}) {
+  const box = (list) => {
+    const m = new Float32Array(W * H);
+    for (const b of list) {
+      const x0 = Math.max(0, Math.floor(b.x)), y0 = Math.max(0, Math.floor(b.y));
+      const x1 = Math.min(W, Math.ceil(b.x + b.w)), y1 = Math.min(H, Math.ceil(b.y + b.h));
+      for (let y = y0; y < y1; y++) for (let x = x0; x < x1; x++) m[y * W + x] = 1;
+    }
+    return boxBlur(m, W, H, Math.max(W, H) * 0.006, 2);
+  };
+  return { sharpness: maps.sharp, faces: box(faces), people: box(people), subject: box(subject ? [subject] : []) };
+}
+
+export const IMPORTANCE_PARTS = [
+  ['sharpness', 'Sharpness (in focus)', 0.6],
+  ['faces', 'Faces', 1],
+  ['people', 'People', 0.8],
+  ['subject', 'Subject box', 0.3],
+];
+
+/** Heatmap: a floor of 0.1 plus the parts added by weight, capped at 1. */
+export function combineImportance(parts, weights, W, H) {
+  const imp = new Float32Array(W * H).fill(0.1);
+  for (const [k, w] of Object.entries(weights)) {
+    const p = parts[k];
+    if (!p || !(w > 0)) continue;
+    for (let i = 0; i < imp.length; i++) imp[i] += w * p[i];
+  }
+  for (let i = 0; i < imp.length; i++) imp[i] = Math.min(1, imp[i]);
+  return imp;
+}
+
+/**
  * A subject box when none is given: the biggest person (with any face in it), else the biggest
  * face grown to head-and-shoulders, else the area holding most of the sharp detail.
  */

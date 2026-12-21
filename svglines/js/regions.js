@@ -56,95 +56,7 @@ export function colorTarget(rgba, W, H, opts = {}) {
   const { lab, pal } = groups.length === 1 ? labelsFor(groups[0].m) :
     voteLabels(groups.map((g) => ({ ...labelsFor(g.m), w: g.w })), rgba, W, H, opts.groupAgree ?? 0.5);
 
-  // --- 2. connected regions (4-connected) of equal label
-  const reg = new Int32Array(N).fill(-1);
-  const area = [], sum = [];
-  const stack = new Int32Array(N);
-  for (let s = 0; s < N; s++) {
-    if (reg[s] >= 0) continue;
-    const id = area.length, L = lab[s];
-    let sp = 0, n = 0;
-    stack[sp++] = s; reg[s] = id;
-    while (sp) {
-      const i = stack[--sp]; n++;
-      const x = i % W;
-      if (x > 0 && reg[i - 1] < 0 && lab[i - 1] === L) { reg[i - 1] = id; stack[sp++] = i - 1; }
-      if (x < W - 1 && reg[i + 1] < 0 && lab[i + 1] === L) { reg[i + 1] = id; stack[sp++] = i + 1; }
-      if (i >= W && reg[i - W] < 0 && lab[i - W] === L) { reg[i - W] = id; stack[sp++] = i - W; }
-      if (i < N - W && reg[i + W] < 0 && lab[i + W] === L) { reg[i + W] = id; stack[sp++] = i + W; }
-    }
-    area.push(n);
-    sum.push(pal[L].map((v) => v * n));
-  }
-
-  // Union-find over regions, tracking area and summed color.
-  const parent = area.map((_, i) => i);
-  const find = (i) => { while (parent[i] !== i) { parent[i] = parent[parent[i]]; i = parent[i]; } return i; };
-  const union = (a, b) => {
-    a = find(a); b = find(b);
-    if (a === b) return a;
-    if (area[a] < area[b]) [a, b] = [b, a];
-    parent[b] = a; area[a] += area[b];
-    for (let c = 0; c < 3; c++) sum[a][c] += sum[b][c];
-    return a;
-  };
-  const color = (r) => sum[r].map((v) => v / area[r]);
-
-  // Count shared border length between region pairs.
-  const adjacency = () => {
-    const adj = new Map();
-    const add = (a, b) => {
-      a = find(a); b = find(b);
-      if (a === b) return;
-      const k = a < b ? a * 1e7 + b : b * 1e7 + a;
-      adj.set(k, (adj.get(k) || 0) + 1);
-    };
-    for (let i = 0; i < N; i++) {
-      if (i % W < W - 1 && reg[i] !== reg[i + 1]) add(reg[i], reg[i + 1]);
-      if (i < N - W && reg[i] !== reg[i + W]) add(reg[i], reg[i + W]);
-    }
-    return [...adj.entries()].map(([k, n]) => [Math.floor(k / 1e7), k % 1e7, n]);
-  };
-
-  // Fold tiny regions into the neighbour they share the most border with.
-  for (let pass = 0; pass < 3; pass++) {
-    const best = new Map();
-    for (const [a, b, n] of adjacency()) {
-      for (const [s, o] of [[a, b], [b, a]]) {
-        if (area[s] >= minRegion) continue;
-        const cur = best.get(s);
-        if (!cur || n > cur[1] || (n === cur[1] && area[o] > area[cur[0]])) best.set(s, [o, n]);
-      }
-    }
-    if (!best.size) break;
-    for (const [s, [o]] of best) if (area[find(s)] < minRegion) union(s, o);
-  }
-
-  // --- 3. merge similar neighbours, closest colors first
-  if (mergeDelta > 0) {
-    for (let pass = 0; pass < 6; pass++) {
-      const pairs = adjacency().map(([a, b]) => [a, b, dist(color(a), color(b))]).filter((p) => p[2] < mergeDelta).sort((p, q) => p[2] - q[2]);
-      if (!pairs.length) break;
-      let merged = 0;
-      for (const [a, b] of pairs) {
-        const ra = find(a), rb = find(b);
-        if (ra === rb) continue;
-        if (dist(color(ra), color(rb)) < mergeDelta) { union(ra, rb); merged++; }
-      }
-      if (!merged) break;
-    }
-  }
-
-  // Final labels.
-  const labels = new Int32Array(N);
-  const roots = new Map();
-  for (let i = 0; i < N; i++) {
-    const r = find(reg[i]);
-    if (!roots.has(r)) roots.set(r, roots.size);
-    labels[i] = roots.get(r);
-  }
-  const colors = [...roots.keys()].map((r) => color(r));
-  const areas = [...roots.keys()].map((r) => area[r]);
+  const { labels, colors, areas } = cleanRegions(lab, pal, W, H, { mergeDelta, minRegion });
 
   // --- 4. draw borders with widths from contrast x size
   const sizeRef = 0.12 * Math.sqrt(N);
@@ -245,7 +157,7 @@ export function colorTarget(rgba, W, H, opts = {}) {
 }
 
 /** Palette from colors that cover real area; each pixel gets the nearest palette color. */
-function paletteLabels(rgba, W, H, N) {
+export function paletteLabels(rgba, W, H, N) {
   const counts = new Map();
   const key = new Uint32Array(N);
   for (let i = 0, j = 0; i < N; i++, j += 4) {
@@ -273,4 +185,105 @@ function paletteLabels(rgba, W, H, N) {
   for (let i = 0; i < N; i++) lab[i] = labelOf.get(key[i]);
   return { lab, pal };
 
+}
+
+/**
+ * Steps 2 and 3: connected regions of equal label, tiny ones folded into the neighbor they
+ * touch most, then neighbors closer in color than `mergeDelta` merged (closest first).
+ * `pal` holds an OKLab color per label. Returns {labels, colors (OKLab), areas}.
+ */
+export function cleanRegions(lab, pal, W, H, { mergeDelta = 8, minRegion = 0 } = {}) {
+  const N = W * H;
+  minRegion = minRegion || Math.max(12, Math.round(N * 0.00004));
+  // --- 2. connected regions (4-connected) of equal label
+  const reg = new Int32Array(N).fill(-1);
+  const area = [], sum = [];
+  const stack = new Int32Array(N);
+  for (let s = 0; s < N; s++) {
+    if (reg[s] >= 0) continue;
+    const id = area.length, L = lab[s];
+    let sp = 0, n = 0;
+    stack[sp++] = s; reg[s] = id;
+    while (sp) {
+      const i = stack[--sp]; n++;
+      const x = i % W;
+      if (x > 0 && reg[i - 1] < 0 && lab[i - 1] === L) { reg[i - 1] = id; stack[sp++] = i - 1; }
+      if (x < W - 1 && reg[i + 1] < 0 && lab[i + 1] === L) { reg[i + 1] = id; stack[sp++] = i + 1; }
+      if (i >= W && reg[i - W] < 0 && lab[i - W] === L) { reg[i - W] = id; stack[sp++] = i - W; }
+      if (i < N - W && reg[i + W] < 0 && lab[i + W] === L) { reg[i + W] = id; stack[sp++] = i + W; }
+    }
+    area.push(n);
+    sum.push(pal[L].map((v) => v * n));
+  }
+
+  // Union-find over regions, tracking area and summed color.
+  const parent = area.map((_, i) => i);
+  const find = (i) => { while (parent[i] !== i) { parent[i] = parent[parent[i]]; i = parent[i]; } return i; };
+  const union = (a, b) => {
+    a = find(a); b = find(b);
+    if (a === b) return a;
+    if (area[a] < area[b]) [a, b] = [b, a];
+    parent[b] = a; area[a] += area[b];
+    for (let c = 0; c < 3; c++) sum[a][c] += sum[b][c];
+    return a;
+  };
+  const color = (r) => sum[r].map((v) => v / area[r]);
+
+  // Count shared border length between region pairs.
+  const adjacency = () => {
+    const adj = new Map();
+    const add = (a, b) => {
+      a = find(a); b = find(b);
+      if (a === b) return;
+      const k = a < b ? a * 1e7 + b : b * 1e7 + a;
+      adj.set(k, (adj.get(k) || 0) + 1);
+    };
+    for (let i = 0; i < N; i++) {
+      if (i % W < W - 1 && reg[i] !== reg[i + 1]) add(reg[i], reg[i + 1]);
+      if (i < N - W && reg[i] !== reg[i + W]) add(reg[i], reg[i + W]);
+    }
+    return [...adj.entries()].map(([k, n]) => [Math.floor(k / 1e7), k % 1e7, n]);
+  };
+
+  // Fold tiny regions into the neighbour they share the most border with.
+  for (let pass = 0; pass < 3; pass++) {
+    const best = new Map();
+    for (const [a, b, n] of adjacency()) {
+      for (const [s, o] of [[a, b], [b, a]]) {
+        if (area[s] >= minRegion) continue;
+        const cur = best.get(s);
+        if (!cur || n > cur[1] || (n === cur[1] && area[o] > area[cur[0]])) best.set(s, [o, n]);
+      }
+    }
+    if (!best.size) break;
+    for (const [s, [o]] of best) if (area[find(s)] < minRegion) union(s, o);
+  }
+
+  // --- 3. merge similar neighbours, closest colors first
+  if (mergeDelta > 0) {
+    for (let pass = 0; pass < 6; pass++) {
+      const pairs = adjacency().map(([a, b]) => [a, b, dist(color(a), color(b))]).filter((p) => p[2] < mergeDelta).sort((p, q) => p[2] - q[2]);
+      if (!pairs.length) break;
+      let merged = 0;
+      for (const [a, b] of pairs) {
+        const ra = find(a), rb = find(b);
+        if (ra === rb) continue;
+        if (dist(color(ra), color(rb)) < mergeDelta) { union(ra, rb); merged++; }
+      }
+      if (!merged) break;
+    }
+  }
+
+  // Final labels.
+  const labels = new Int32Array(N);
+  const roots = new Map();
+  for (let i = 0; i < N; i++) {
+    const r = find(reg[i]);
+    if (!roots.has(r)) roots.set(r, roots.size);
+    labels[i] = roots.get(r);
+  }
+  const colors = [...roots.keys()].map((r) => color(r));
+  const areas = [...roots.keys()].map((r) => area[r]);
+
+  return { labels, colors, areas };
 }

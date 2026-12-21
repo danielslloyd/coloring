@@ -60,11 +60,20 @@ input[type=text] { font: inherit; font-size: 12px; padding: 4px 6px; border: 1px
 #underOpacity { width: 70px; vertical-align: middle; }
 .model + .model { margin-top: 8px; }
 
-/* Ensembles: a checkbox and a weight slider per method. */
-.ens { display: flex; flex-direction: column; gap: 4px; padding: 6px 0; border-top: 1px solid #e5e2dc; }
-.ensHead { display: flex; justify-content: space-between; font-weight: 600; }
-.ensHead span { font-weight: 400; font-size: 0.85em; color: #777; }
-.ensRow { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
-.ensRow label { flex: 1; }
-.ensRow input[type=range] { width: 80px; }
-.ensRow:has(input[type=checkbox]:not(:checked)) input[type=range] { opacity: 0.35; }
+/* Color-image stages: Importance and Borders. */
+.stage { display: flex; flex-direction: column; gap: 6px; padding: 8px 0; border-top: 1px solid #e5e2dc; }
+.stage h3 { margin: 0; font-size: 1em; }
+.stage h3 small { font-weight: 400; color: #777; margin-left: 4px; }
+.bHead { display: flex; justify-content: space-between; font-size: 0.85em; color: #777; }
+.bRow { border-radius: 6px; padding: 2px 4px; }
+.bRow:hover, .bRow.hot { background: #fdecec; }
+.bRow.off .bName { color: #999; }
+.bTop { display: flex; align-items: center; gap: 6px; }
+.bName { flex: 1; text-align: left; background: none; border: none; padding: 2px 0; font: inherit; color: inherit; cursor: pointer; }
+.bName:hover { text-decoration: underline; }
+.bTop input[type=range] { width: 70px; }
+.bWeight { width: 2.2em; font-size: 0.85em; color: #555; }
+.icon { background: none; border: none; cursor: pointer; padding: 0 3px; color: #777; font-size: 1em; }
+.icon:hover { color: #000; }
+.bParams { display: flex; flex-direction: column; gap: 4px; padding: 4px 0 6px 24px; font-size: 0.9em; }
+.paramHead { display: flex; justify-content: space-between; }
