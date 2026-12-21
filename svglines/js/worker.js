@@ -19,8 +19,9 @@ function done(id, result, t0) {
   if (state.cache.length > 24) state.cache.shift();
   post(id, 'done', {
     svg: toSVG(result.model, W, H, { outW, outH }), model: result.model, iou: result.iou, loss: result.loss,
-    strokes: result.strokes, nodes: result.nodes, ms: performance.now() - t0, errorMap: result.errorMap.buffer, ...state.info,
-  }, [result.errorMap.buffer]);
+    strokes: result.strokes, nodes: result.nodes, ms: performance.now() - t0, errorMap: result.errorMap.buffer,
+    missMap: result.missMap.buffer, extraMap: result.extraMap.buffer, terms: result.terms, strokeValue: result.strokeValue.buffer, ...state.info,
+  }, [result.errorMap.buffer, result.missMap.buffer, result.extraMap.buffer, result.strokeValue.buffer]);
 }
 
 function progress(id) {

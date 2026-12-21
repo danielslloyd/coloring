@@ -84,6 +84,23 @@
       </fieldset>
 
       <fieldset>
+        <legend>Objective</legend>
+        <select id="objPreset">
+          <option value="faithful">Faithful: ink only, plus Simplicity</option>
+          <option value="clean">Clean: fewer points, smoother, shorter</option>
+          <option value="coloring">Coloring page: closed shapes, few loose ends</option>
+          <option value="custom">Custom</option>
+        </select>
+        <details id="objAdvanced">
+          <summary>Advanced: each term's weight</summary>
+          <div id="objSliders" class="col"></div>
+          <label class="inline"><input type="checkbox" id="brushAll" checked> Simplify/Detail paint scales every complexity term</label>
+          <small>Off: the painted areas only change the per-curve cost (Simplicity), as before.</small>
+        </details>
+        <small>The fit minimizes the sum of these terms. The table under the fit shows each one.</small>
+      </fieldset>
+
+      <fieldset>
         <legend>Effort</legend>
         <select id="effort">
           <option value="quick">Quick</option>
@@ -121,10 +138,17 @@
           <option value="clusters">Clusters</option>
         </select></label> <input type="range" id="underOpacity" min="0.1" max="1" step="0.05" value="0.45" title="Layer opacity"></figcaption>
         <div class="frame" id="fitFrame"><canvas id="ghostCanvas" class="hidden"></canvas><div id="fit"></div></div>
+        <table id="costTable" class="costTable"></table>
       </figure>
       <figure>
-        <figcaption>Error <span class="legend"><i class="miss"></i>missed <i class="extra"></i>extra</span></figcaption>
-        <div class="frame"><canvas id="err"></canvas></div>
+        <figcaption>Error <select id="errView">
+          <option value="both">Missed and extra</option>
+          <option value="missed">Missed ink (weighted)</option>
+          <option value="extra">Extra ink (weighted)</option>
+          <option value="ends">Loose ends</option>
+          <option value="value">What each curve is worth</option>
+        </select> <span class="legend" id="errLegend"></span></figcaption>
+        <div class="frame"><div class="stack"><canvas id="err"></canvas><svg id="errOverlay" xmlns="http://www.w3.org/2000/svg"></svg></div></div>
       </figure>
     </section>
   </main>

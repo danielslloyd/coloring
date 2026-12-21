@@ -1,11 +1,20 @@
 // Loss-driven fitting of a stroke graph to a raster line drawing.
 //
 // Model: nodes (shared end points) and strokes (cubic Béziers between two nodes, with a width).
-// Loss: sum over pixels of (coverage - target)^2, where coverage is a soft rendering of the
-// strokes (round caps, like SVG), plus a per-stroke complexity cost `lambda`. An optional
-// per-pixel weight `Wt` (from the color pipeline's votes) makes some pixels matter more.
-// Continuous parameters are optimized with Adam using analytic gradients; structural edits
-// (prune, merge, split, add) are accepted only when they lower loss + lambda * strokeCount.
+// Objective, as separate weighted terms:
+//   missed ink   wMiss  * sum of (target - coverage)^2 where coverage < target
+//   extra ink    wExtra * sum of (coverage - target)^2 where coverage > target
+//   per curve    lambda (the Simplicity slider) per cubic
+//   per point    wPoint per node (end points and joins)
+//   loose ends   wEnd   per node with one curve
+//   length       wLen   per pixel of curve
+//   bend         wBend  per radian a curve turns along its length
+// Coverage is a soft rendering of the strokes (round caps, like SVG). An optional per-pixel
+// weight `Wt` (from the color pipeline) makes some pixels matter more. The painted
+// simplify/detail map scales the complexity terms (all of them, or only the per-curve cost).
+// Continuous parameters are optimized with Adam (analytic gradients for the pixel terms,
+// finite differences for length and bend); structural edits (prune, merge, join loose ends)
+// are accepted only when they lower the whole objective.
 
 import * as B from './bezier.js';
 import { components, distanceTo } from './raster.js';
@@ -14,6 +23,31 @@ import { thin, traceSkeleton } from './skeleton.js';
 const sigmoid = (x) => 1 / (1 + Math.exp(-x));
 const BINS = 8;
 const S_LO = 0.28; // final edge softness (about one pixel of antialiasing)
+const GEO_N = 16;  // samples per curve for length and bend
+
+/** Length and total turning (radians) of a cubic, from GEO_N samples. */
+function curveGeom(c) {
+  let len = 0, turn = 0, px = c[0], py = c[1], pdx = 0, pdy = 0, has = false;
+  for (let j = 1; j <= GEO_N; j++) {
+    const t = j / GEO_N, mt = 1 - t;
+    const a = mt * mt * mt, b = 3 * t * mt * mt, d = 3 * t * t * mt, e = t * t * t;
+    const x = a * c[0] + b * c[2] + d * c[4] + e * c[6], y = a * c[1] + b * c[3] + d * c[5] + e * c[7];
+    const dx = x - px, dy = y - py, l = Math.hypot(dx, dy);
+    len += l;
+    if (l > 1e-6) {
+      if (has) turn += Math.abs(Math.atan2(pdx * dy - pdy * dx, pdx * dx + pdy * dy));
+      pdx = dx; pdy = dy; has = true;
+    }
+    px = x; py = y;
+  }
+  return { len, turn };
+}
+
+/** The objective's terms, in display order: [key, label, unit]. */
+export const TERMS = [
+  ['missed', 'Missed ink', 'px²'], ['extra', 'Extra ink', 'px²'], ['curves', 'Per curve', 'curves'],
+  ['points', 'Per point', 'points'], ['ends', 'Loose ends', 'ends'], ['length', 'Length', 'px'], ['bend', 'Bend', 'rad'],
+];
 
 function makeBuf(n) {
   return {
@@ -35,6 +69,12 @@ export class Fitter {
     this.setTarget(target);
     this.opts = Object.assign({
       lambda: 6,            // complexity cost per stroke, in pixel-error units
+      wMiss: 1, wExtra: 1,  // pixel error weights, below and above the target
+      wPoint: 0,            // cost per node
+      wEnd: 0,              // cost per loose end (node with one curve)
+      wLen: 0,              // cost per pixel of curve length
+      wBend: 0,             // cost per radian of turning along a curve
+      brushAll: true,       // the painted simplify/detail map scales every complexity term (else only per curve)
       widthMode: 'free',    // 'free' | 'one' | 'two'
       widths: null,         // fixed class widths, or null to optimize them
       minWidth: 0.8,
@@ -193,13 +233,13 @@ export class Fitter {
     }
     if (extra) for (const e of extra) this.raster(buf, -1, e.c, e.w, s, bh, null);
     let L = 0;
-    const W = this.W, T = this.T, Wt = this.Wt;
+    const W = this.W, T = this.T, Wt = this.Wt, wM = this.opts.wMiss, wE = this.opts.wExtra;
     for (let y = 0; y < bh; y++) {
       for (let x = 0; x < buf.w; x++) {
         const i = y * buf.w + x;
         const c = buf.stamp[i] === buf.cur ? sigmoid(-buf.score[i] / s) : 0;
         const j = (y + y0) * W + x + x0, t = T[j];
-        L += (Wt ? Wt[j] : 1) * (c - t) * (c - t);
+        L += (Wt ? Wt[j] : 1) * (c > t ? wE : wM) * (c - t) * (c - t);
       }
     }
     return L;
@@ -235,7 +275,8 @@ export class Fitter {
     const gs = new Float64Array(nS * 5), gn = new Float64Array(nN * 2);
     const gc = new Float64Array(Math.max(1, this.classW.length));
     const err = new Float64Array(nS), errBin = new Float64Array(nS * BINS);
-    let loss = this.sumT2;
+    const wM = this.opts.wMiss, wE = this.opts.wExtra;
+    let loss = wM * this.sumT2;
     const free = this.opts.widthMode === 'free';
     for (let p = 0; p < buf.nt; p++) {
       const i = buf.touched[p];
@@ -247,8 +288,8 @@ export class Fitter {
       const d = Math.sqrt(dx * dx + dy * dy);
       const c = sigmoid((w / 2 - d) / s);
       const t = T[i];
-      const r = c - t, wt = this.Wt ? this.Wt[i] : 1;
-      loss += wt * (r * r - t * t);
+      const r = c - t, wt = (this.Wt ? this.Wt[i] : 1) * (r > 0 ? wE : wM);
+      loss += wt * r * r - (this.Wt ? this.Wt[i] : 1) * wM * t * t;
       err[k] += wt * r * r;
       const tk = buf.tt[i];
       errBin[k * BINS + Math.min(BINS - 1, (tk * BINS) | 0)] += wt * r * r;
@@ -283,6 +324,32 @@ export class Fitter {
         gs[k * 5] += gx * b1; gs[k * 5 + 1] += gy * b1;
         gs[k * 5 + 2] += gx * b2; gs[k * 5 + 3] += gy * b2;
         gn[st.b * 2] += gx * b3; gn[st.b * 2 + 1] += gy * b3;
+      }
+    }
+    // Length and bend: finite differences on each curve's eight coordinates.
+    const { wLen, wBend } = this.opts;
+    if (wLen > 0 || wBend > 0) {
+      const h = 0.05;
+      const pinnedN = new Uint8Array(nN);
+      for (const st of this.strokes) if (st.locked) { pinnedN[st.a] = 1; pinnedN[st.b] = 1; }
+      for (let k = 0; k < nS; k++) {
+        const st = this.strokes[k];
+        if (st.locked) continue;
+        const c = this.ctrl(st);
+        const m = this.opts.brushAll === false ? 1 : this.mapMult(c);
+        const f = (cc) => { const g = curveGeom(cc); return m * (wLen * g.len + wBend * g.turn); };
+        loss += f(c);
+        for (let q = 0; q < 8; q++) {
+          if ((q < 2 && pinnedN[st.a]) || (q >= 6 && pinnedN[st.b])) continue;
+          const v = c[q];
+          c[q] = v + h; const fp = f(c);
+          c[q] = v - h; const fm = f(c);
+          c[q] = v;
+          const g = (fp - fm) / (2 * h);
+          if (q < 2) gn[st.a * 2 + q] += g;
+          else if (q < 6) gs[k * 5 + q - 2] += g;
+          else gn[st.b * 2 + q - 6] += g;
+        }
       }
     }
     // Mild regularizer on control-arm lengths keeps curves from looping or overshooting.
@@ -542,7 +609,79 @@ export class Fitter {
    * Join dangling end points to a nearby node (within about one line width), so lines that
    * visibly touch also touch in the model. This keeps regions closed for coloring later.
    */
-  closeGaps() {
+  closeGaps(s = S_LO) {
+    const joinedByCost = this.opts.wEnd > 0 ? this.joinLooseEnds(s) : 0;
+    return joinedByCost + this.closeTouching();
+  }
+
+  /**
+   * With a loose-end cost: move each loose end onto nearby geometry (a node, or a new
+   * T-junction on a curve) when what it saves beats the pixel error it adds.
+   */
+  joinLooseEnds(s) {
+    let deg = this.degrees();
+    let joined = 0;
+    const nEnds = this.nodes.length;
+    for (let n = 0; n < nEnds; n++) {
+      if (deg[n] !== 1) continue;
+      const k = this.strokes.findIndex((st) => st.alive && (st.a === n || st.b === n));
+      if (k < 0) continue;
+      const st = this.strokes[k];
+      if (st.locked) continue;
+      const w = this.width(st), p = this.nodes[n];
+      const other = st.a === n ? st.b : st.a;
+      const reach = Math.max(w + 1, Math.min(6 * w + 4, w + this.opts.wEnd));
+      // Candidate: the nearest node, or the nearest point on another curve.
+      let best = null;
+      for (let j = 0; j < this.nodes.length; j++) {
+        if (j === n || j === other || !deg[j]) continue;
+        const d = Math.hypot(this.nodes[j].x - p.x, this.nodes[j].y - p.y);
+        if (d < reach && (!best || d < best.d)) best = { d, node: j, x: this.nodes[j].x, y: this.nodes[j].y };
+      }
+      const near = this.overlapping([p.x - reach, p.y - reach, p.x + reach, p.y + reach], s);
+      for (const q of near) {
+        if (q === k) continue;
+        const sq = this.strokes[q];
+        if (!sq.alive) continue;
+        const { xs, ys, ts } = B.sample(this.ctrl(sq), 24);
+        for (let j = 1; j < 24; j++) {
+          const d = Math.hypot(xs[j] - p.x, ys[j] - p.y);
+          if (d < reach && (!best || d < best.d - 0.5)) best = { d, stroke: q, t: ts[j], x: xs[j], y: ys[j] };
+        }
+      }
+      if (!best) continue;
+      // The moved curve: its end on the candidate, control arm shifted with it.
+      const c0 = this.ctrl(st), c1 = c0.slice();
+      const dx = best.x - p.x, dy = best.y - p.y;
+      if (st.a === n) { c1[0] += dx; c1[1] += dy; c1[2] += dx; c1[3] += dy; } else { c1[6] += dx; c1[7] += dy; c1[4] += dx; c1[5] += dy; }
+      const b0 = this.bbox(c0, w, s), b1 = this.bbox(c1, w, s);
+      const box = [Math.min(b0[0], b1[0]), Math.min(b0[1], b1[1]), Math.max(b0[2], b1[2]), Math.max(b0[3], b1[3])];
+      const list = this.overlapping(box, s);
+      const before = this.localLoss(list, [], null, box, s);
+      const after = this.localLoss(list, [k], [{ c: c1, w }], box, s);
+      let saving = this.nodeCost(n, 1) + this.curveCost(c0) - this.curveCost(c1);
+      if (best.node !== undefined) saving += this.nodeCost(best.node, deg[best.node]) - this.nodeCost(best.node, deg[best.node] + 1);
+      else saving -= this.opts.lambda + this.opts.wPoint; // a split adds a curve and a point
+      if (after - before >= saving) continue;
+      let target = best.node;
+      if (target === undefined) {
+        const sq = this.strokes[best.stroke];
+        if (sq.locked) continue;
+        target = this.splitStroke(sq, best.t).node;
+      }
+      const T = this.nodes[target];
+      const ddx = T.x - p.x, ddy = T.y - p.y;
+      if (st.a === n) { st.c[0] += ddx; st.c[1] += ddy; st.a = target; } else { st.c[2] += ddx; st.c[3] += ddy; st.b = target; }
+      st.m.fill(0); st.v.fill(0); st.n = 0;
+      joined++;
+      deg = this.degrees(); // a split may have added a node
+    }
+    if (joined) this.compact();
+    return joined;
+  }
+
+  /** Join dangling end points that visibly touch another node (within about a line width). */
+  closeTouching() {
     const deg = this.degrees();
     const map = new Int32Array(this.nodes.length).map((_, i) => i);
     const strokeOf = new Map();
@@ -576,26 +715,60 @@ export class Fitter {
     return joined;
   }
 
-  /**
-   * Complexity cost for one stroke: the global simplicity times the painted simplicity map
-   * (simplify brush > 1, detail brush < 1) averaged along the curve.
-   */
-  lamAt(st) {
-    const lam = this.opts.lambda, map = this.opts.lambdaMap;
-    if (!map) return lam;
-    const c = this.ctrl(st);
+  /** The painted simplicity map (simplify > 1, detail < 1) averaged along a curve; 1 without one. */
+  mapMult(c) {
+    const map = this.opts.lambdaMap;
+    if (!map) return 1;
     let sum = 0;
     for (const t of [0.1, 0.3, 0.5, 0.7, 0.9]) {
       const [x, y] = B.point(c, t);
       const xi = Math.min(this.W - 1, Math.max(0, Math.floor(x))), yi = Math.min(this.H - 1, Math.max(0, Math.floor(y)));
       sum += map[yi * this.W + xi];
     }
-    return lam * sum / 5;
+    return sum / 5;
   }
 
-  /** Remove strokes whose removal costs less than lambda. */
+  /** Per-curve cost alone (Simplicity times the painted map), for heuristics. */
+  lamAt(st) { return this.opts.lambda * this.mapMult(this.ctrl(st)); }
+
+  /** Complexity cost of one curve (control points c): per curve, length and bend. */
+  curveCost(c) {
+    const o = this.opts, m = this.mapMult(c);
+    let cost = o.lambda * m;
+    if (o.wLen > 0 || o.wBend > 0) {
+      const g = curveGeom(c);
+      cost += (o.brushAll === false ? 1 : m) * (o.wLen * g.len + o.wBend * g.turn);
+    }
+    return cost;
+  }
+
+  /** Cost of node n when it has `deg` curves: per point, plus loose end at degree 1. */
+  nodeCost(n, deg) {
+    if (deg <= 0) return 0;
+    const o = this.opts;
+    const base = o.wPoint + (deg === 1 ? o.wEnd : 0);
+    if (!base) return 0;
+    let m = 1;
+    if (o.lambdaMap && o.brushAll !== false) {
+      const nd = this.nodes[n];
+      const xi = Math.min(this.W - 1, Math.max(0, Math.floor(nd.x))), yi = Math.min(this.H - 1, Math.max(0, Math.floor(nd.y)));
+      m = o.lambdaMap[yi * this.W + xi];
+    }
+    return base * m;
+  }
+
+  /** What removing stroke st saves: its own cost, plus the node costs that change. */
+  removalSaving(st, deg) {
+    let save = this.curveCost(this.ctrl(st));
+    if (st.a === st.b) save += this.nodeCost(st.a, deg[st.a]) - this.nodeCost(st.a, deg[st.a] - 2);
+    else for (const n of [st.a, st.b]) save += this.nodeCost(n, deg[n]) - this.nodeCost(n, deg[n] - 1);
+    return save;
+  }
+
+  /** Remove strokes whose removal raises the pixel error by less than they cost. */
   prune(s) {
     let removed = 0;
+    const deg = this.degrees();
     const order = this.strokes.map((_, k) => k).sort((a, b) => (this.lastErr?.[b] ?? 0) - (this.lastErr?.[a] ?? 0));
     for (const k of order) {
       const st = this.strokes[k];
@@ -604,7 +777,10 @@ export class Fitter {
       const list = this.overlapping(box, s);
       const before = this.localLoss(list, [], null, box, s);
       const after = this.localLoss(list, [k], null, box, s);
-      if (after - before < this.lamAt(st)) { st.alive = false; removed++; }
+      if (after - before < this.removalSaving(st, deg)) {
+        st.alive = false; removed++;
+        deg[st.a]--; deg[st.b]--;
+      }
     }
     if (removed) this.compact();
     return removed;
@@ -626,7 +802,6 @@ export class Fitter {
       if (busy.has(k1) || busy.has(k2)) continue;
       const s1 = this.strokes[k1], s2 = this.strokes[k2];
       if (!s1.alive || !s2.alive || s1.locked || s2.locked) continue;
-      const lam = (this.lamAt(s1) + this.lamAt(s2)) / 2;
       if (this.opts.widthMode !== 'free' && s1.cls !== s2.cls) continue;
       let c1 = this.ctrl(s1), c2 = this.ctrl(s2);
       const rev = (c) => [c[6], c[7], c[4], c[5], c[2], c[3], c[0], c[1]];
@@ -658,7 +833,9 @@ export class Fitter {
       const list = this.overlapping(box, s);
       const before = this.localLoss(list, [], null, box, s);
       const after = this.localLoss(list, [k1, k2], [cand], box, s);
-      if (after - before < lam) {
+      // Saves a curve and the joining point; length and bend change with the shape.
+      const saving = this.curveCost(c1) + this.curveCost(c2) - this.curveCost(fit.c) + this.nodeCost(n, 2);
+      if (after - before < saving) {
         s1.a = startA; s1.b = endB; s1.c = [fit.c[2], fit.c[3], fit.c[4], fit.c[5]];
         s1.w = w; s1.m.fill(0); s1.v.fill(0); s1.n = 0;
         s2.alive = false;
@@ -746,29 +923,69 @@ export class Fitter {
 
   // ---------- reporting ----------
 
-  totalObjective() {
-    return this.lastLoss + this.opts.lambda * this.strokes.length;
+  /** The complexity terms: {curves, points, ends, length, bend}, each {amount, cost}. */
+  complexityTerms() {
+    const o = this.opts, deg = this.degrees();
+    const t = { curves: { amount: 0, cost: 0 }, points: { amount: 0, cost: 0 }, ends: { amount: 0, cost: 0 }, length: { amount: 0, cost: 0 }, bend: { amount: 0, cost: 0 } };
+    for (const st of this.strokes) {
+      if (!st.alive) continue;
+      const c = this.ctrl(st), m = this.mapMult(c), ma = o.brushAll === false ? 1 : m, g = curveGeom(c);
+      t.curves.amount++; t.curves.cost += o.lambda * m;
+      t.length.amount += g.len; t.length.cost += ma * o.wLen * g.len;
+      t.bend.amount += g.turn; t.bend.cost += ma * o.wBend * g.turn;
+    }
+    for (let n = 0; n < this.nodes.length; n++) {
+      if (!deg[n]) continue;
+      t.points.amount++;
+      if (deg[n] === 1) t.ends.amount++;
+      const full = this.nodeCost(n, deg[n]);
+      const endPart = deg[n] === 1 && o.wPoint + o.wEnd > 0 ? full * o.wEnd / (o.wPoint + o.wEnd) : 0;
+      t.points.cost += full - endPart; t.ends.cost += endPart;
+    }
+    return t;
+  }
+
+  /**
+   * What each curve is worth: the pixel error its removal would add, minus what removing it
+   * saves. Negative means it costs more than it earns (prune would take it at this softness).
+   */
+  strokeValues(s = S_LO) {
+    const deg = this.degrees();
+    return Float32Array.from(this.strokes, (st, k) => {
+      const box = this.bbox(this.ctrl(st), this.width(st), s);
+      const list = this.overlapping(box, s);
+      return this.localLoss(list, [k], null, box, s) - this.localLoss(list, [], null, box, s) - this.removalSaving(st, deg);
+    });
   }
 
   /** IoU between soft target and rendering, plus an RGBA error map. */
   evaluate(s = 0.28) {
     const { W, H, T, buf } = this;
     this.renderAll(s);
-    const img = new Uint8ClampedArray(W * H * 4);
-    let inter = 0, uni = 0, loss = 0;
+    const img = new Uint8ClampedArray(W * H * 4), missImg = new Uint8ClampedArray(W * H * 4), extraImg = new Uint8ClampedArray(W * H * 4);
+    const { wMiss, wExtra } = this.opts;
+    let inter = 0, uni = 0, loss = 0, missA = 0, missC = 0, extraA = 0, extraC = 0;
     for (let i = 0; i < W * H; i++) {
       let c = 0;
       if (buf.stamp[i] === buf.cur) c = sigmoid(-buf.score[i] / s);
       const t = T[i];
-      inter += Math.min(c, t); uni += Math.max(c, t); loss += (this.Wt ? this.Wt[i] : 1) * (c - t) * (c - t);
+      const wt = this.Wt ? this.Wt[i] : 1, e2 = (c - t) * (c - t);
+      inter += Math.min(c, t); uni += Math.max(c, t);
+      if (c > t) { extraA += e2; extraC += wt * wExtra * e2; } else { missA += e2; missC += wt * wMiss * e2; }
       const match = Math.min(c, t), miss = Math.max(0, t - c), extra = Math.max(0, c - t);
       const j = i * 4;
       img[j] = 255 - 170 * match - 30 * miss - 230 * extra;
       img[j + 1] = 255 - 170 * match - 220 * miss - 130 * extra;
       img[j + 2] = 255 - 170 * match - 220 * miss - 20 * extra;
       img[j + 3] = 255;
+      // Each side alone, weighted like the loss, so faint but heavily weighted pixels show.
+      const wm = Math.min(1, wt * wMiss * miss), we = Math.min(1, wt * wExtra * extra);
+      missImg[j] = 255 - 30 * wm - 60 * match; missImg[j + 1] = 255 - 220 * wm - 60 * match; missImg[j + 2] = 255 - 220 * wm - 60 * match; missImg[j + 3] = 255;
+      extraImg[j] = 255 - 230 * we - 60 * match; extraImg[j + 1] = 255 - 130 * we - 60 * match; extraImg[j + 2] = 255 - 20 * we - 60 * match; extraImg[j + 3] = 255;
     }
-    return { iou: uni > 0 ? inter / uni : 1, loss, errorMap: img };
+    loss = missC + extraC;
+    const terms = { missed: { amount: missA, cost: missC }, extra: { amount: extraA, cost: extraC }, ...this.complexityTerms() };
+    return { iou: uni > 0 ? inter / uni : 1, loss, errorMap: img, missMap: missImg, extraMap: extraImg, terms };
   }
 
   /** Replace the model with a snapshot (from snapshot() or an SVG import). */
@@ -836,7 +1053,7 @@ export function fitDrawing(target, W, H, opts = {}, onProgress = () => {}) {
     ops.pruned = f.prune(s);
     ops.reclassed = f.reassignClasses(s);
     f.mergeCloseNodes(1.0);
-    ops.joined = f.closeGaps();
+    ops.joined = f.closeGaps(s);
     onProgress({ stage: 'round', round: r + 1, rounds, loss: f.lastLoss, strokes: f.strokes.length, ops, model: f.snapshot() });
   }
   optimize(f, sLo, polish, 0.15);
@@ -848,7 +1065,7 @@ export function fitDrawing(target, W, H, opts = {}, onProgress = () => {}) {
 
 function finish(f) {
   const ev = f.evaluate(S_LO);
-  return { fitter: f, model: f.snapshot(), ...ev, strokes: f.strokes.length, nodes: f.nodes.length };
+  return { fitter: f, model: f.snapshot(), ...ev, strokeValue: f.strokeValues(S_LO), strokes: f.strokes.length, nodes: f.nodes.length };
 }
 
 /**
@@ -867,7 +1084,7 @@ export function refit(f, snap, onProgress = () => {}, maxRounds = 6) {
     ops.pruned = f.prune(s);
     ops.reclassed = f.reassignClasses(s);
     f.mergeCloseNodes(1.0);
-    ops.joined = f.closeGaps();
+    ops.joined = f.closeGaps(s);
     optimize(f, s, 25, 0.1);
     onProgress({ stage: 'round', round: r + 1, rounds: maxRounds, strokes: f.strokes.length, ops, model: f.snapshot() });
     if (!ops.added && !ops.split && !ops.merged && !ops.pruned && !ops.reclassed) break;
