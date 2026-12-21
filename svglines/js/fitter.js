@@ -64,8 +64,9 @@ export class Fitter {
     return this.nodes.length - 1;
   }
 
-  addStroke(a, b, c, w, cls = 0) {
-    const st = { a, b, c: [c[2], c[3], c[4], c[5]], w, cls, m: new Float64Array(5), v: new Float64Array(5), n: 0, alive: true };
+  addStroke(a, b, c, w, cls = 0, locked = false) {
+    // locked strokes were drawn or placed by hand: the fitter never moves, merges or removes them.
+    const st = { a, b, c: [c[2], c[3], c[4], c[5]], w, cls, locked, m: new Float64Array(5), v: new Float64Array(5), n: 0, alive: true };
     this.strokes.push(st);
     return st;
   }
@@ -76,7 +77,7 @@ export class Fitter {
   }
 
   width(st) {
-    return this.opts.widthMode === 'free' ? st.w : this.classW[st.cls];
+    return this.opts.widthMode === 'free' || st.locked ? st.w : this.classW[st.cls];
   }
 
   degrees() {
@@ -232,7 +233,7 @@ export class Fitter {
       const i = buf.touched[p];
       const k = buf.sid[i];
       const st = this.strokes[k];
-      const w = free ? st.w : this.classW[st.cls];
+      const w = free || st.locked ? st.w : this.classW[st.cls];
       const px = (i % W) + 0.5, py = ((i / W) | 0) + 0.5;
       const dx = px - buf.qx[i], dy = py - buf.qy[i];
       const d = Math.sqrt(dx * dx + dy * dy);
@@ -297,7 +298,10 @@ export class Fitter {
       const vh = obj.v[idx] / (1 - Math.pow(b2, obj.n));
       return rate * mh / (Math.sqrt(vh) + eps);
     };
+    const pinned = new Uint8Array(nN);
+    for (const st of this.strokes) if (st.locked) { pinned[st.a] = 1; pinned[st.b] = 1; }
     for (let i = 0; i < nN; i++) {
+      if (pinned[i]) continue;
       const nd = this.nodes[i];
       nd.n++;
       nd.x -= upd(nd, 0, gn[i * 2], lr);
@@ -306,6 +310,7 @@ export class Fitter {
     const maxW = Math.max(this.W, this.H) / 4;
     for (let k = 0; k < nS; k++) {
       const st = this.strokes[k];
+      if (st.locked) continue;
       st.n++;
       for (let j = 0; j < 4; j++) st.c[j] -= upd(st, j, gs[k * 5 + j], lr);
       if (free) st.w = Math.min(maxW, Math.max(this.opts.minWidth, st.w - upd(st, 4, gs[k * 5 + 4], lr * 0.3)));
@@ -563,19 +568,35 @@ export class Fitter {
     return joined;
   }
 
+  /**
+   * Complexity cost for one stroke: the global simplicity times the painted simplicity map
+   * (simplify brush > 1, detail brush < 1) averaged along the curve.
+   */
+  lamAt(st) {
+    const lam = this.opts.lambda, map = this.opts.lambdaMap;
+    if (!map) return lam;
+    const c = this.ctrl(st);
+    let sum = 0;
+    for (const t of [0.1, 0.3, 0.5, 0.7, 0.9]) {
+      const [x, y] = B.point(c, t);
+      const xi = Math.min(this.W - 1, Math.max(0, Math.floor(x))), yi = Math.min(this.H - 1, Math.max(0, Math.floor(y)));
+      sum += map[yi * this.W + xi];
+    }
+    return lam * sum / 5;
+  }
+
   /** Remove strokes whose removal costs less than lambda. */
   prune(s) {
-    const lam = this.opts.lambda;
     let removed = 0;
     const order = this.strokes.map((_, k) => k).sort((a, b) => (this.lastErr?.[b] ?? 0) - (this.lastErr?.[a] ?? 0));
     for (const k of order) {
       const st = this.strokes[k];
-      if (!st.alive) continue;
+      if (!st.alive || st.locked) continue;
       const box = this.bbox(this.ctrl(st), this.width(st), s);
       const list = this.overlapping(box, s);
       const before = this.localLoss(list, [], null, box, s);
       const after = this.localLoss(list, [k], null, box, s);
-      if (after - before < lam) { st.alive = false; removed++; }
+      if (after - before < this.lamAt(st)) { st.alive = false; removed++; }
     }
     if (removed) this.compact();
     return removed;
@@ -583,7 +604,6 @@ export class Fitter {
 
   /** Merge pairs of strokes meeting at a degree-2 node into one cubic when it pays off. */
   merge(s) {
-    const lam = this.opts.lambda;
     let merged = 0;
     const incident = () => {
       const inc = this.nodes.map(() => []);
@@ -597,7 +617,8 @@ export class Fitter {
       const [k1, k2] = inc[n];
       if (busy.has(k1) || busy.has(k2)) continue;
       const s1 = this.strokes[k1], s2 = this.strokes[k2];
-      if (!s1.alive || !s2.alive) continue;
+      if (!s1.alive || !s2.alive || s1.locked || s2.locked) continue;
+      const lam = (this.lamAt(s1) + this.lamAt(s2)) / 2;
       if (this.opts.widthMode !== 'free' && s1.cls !== s2.cls) continue;
       let c1 = this.ctrl(s1), c2 = this.ctrl(s2);
       const rev = (c) => [c[6], c[7], c[4], c[5], c[2], c[3], c[0], c[1]];
@@ -644,13 +665,13 @@ export class Fitter {
   /** Split strokes that carry a lot of error so the optimizer gets more freedom there. */
   splitBad(s) {
     if (!this.lastErr) return 0;
-    const lam = this.opts.lambda;
     const cands = [];
     this.strokes.forEach((st, k) => {
       if (k >= this.lastErr.length) return;
       // Split only where error is well above what an exact fit leaves at this softness.
       const len = B.polyLength(this.ctrl(st));
-      if (len > 8 && this.lastErr[k] > 3 * lam + 4 && this.lastErr[k] / len > 0.6 * s * s + 0.15) cands.push(k);
+      const lam = this.lamAt(st);
+      if (!st.locked && len > 8 && this.lastErr[k] > 3 * lam + 4 && this.lastErr[k] / len > 0.6 * s * s + 0.15) cands.push(k);
     });
     cands.sort((a, b) => this.lastErr[b] - this.lastErr[a]);
     const limit = Math.max(4, Math.ceil(this.strokes.length * 0.2));
@@ -674,6 +695,7 @@ export class Fitter {
     for (let i = 0; i < miss.length; i++) {
       if (T[i] < 0.5) continue;
       if (buf.stamp[i] === buf.cur && buf.score[i] < 1.0) continue;
+      if (this.opts.suppressMap && this.opts.suppressMap[i]) continue; // erased by hand: don't bring it back
       miss[i] = 1; any++;
     }
     if (!any) return 0;
@@ -748,7 +770,7 @@ export class Fitter {
     for (const [x, y] of snap.nodes) this.addNode(x, y);
     for (const st of snap.strokes) {
       const A = snap.nodes[st.a], Bn = snap.nodes[st.b];
-      this.addStroke(st.a, st.b, [A[0], A[1], st.c[0], st.c[1], st.c[2], st.c[3], Bn[0], Bn[1]], st.w, st.cls || 0);
+      this.addStroke(st.a, st.b, [A[0], A[1], st.c[0], st.c[1], st.c[2], st.c[3], Bn[0], Bn[1]], st.w, st.cls || 0, !!st.locked);
     }
     this.classW = [];
     if (this.opts.widthMode !== 'free') {
@@ -763,7 +785,7 @@ export class Fitter {
   snapshot() {
     return {
       nodes: this.nodes.map((n) => [n.x, n.y]),
-      strokes: this.strokes.filter((s) => s.alive).map((s) => ({ a: s.a, b: s.b, c: s.c.slice(), w: this.width(s), cls: s.cls })),
+      strokes: this.strokes.filter((s) => s.alive).map((s) => ({ a: s.a, b: s.b, c: s.c.slice(), w: s.locked ? s.w : this.width(s), cls: s.cls, ...(s.locked ? { locked: true } : {}) })),
       widthMode: this.opts.widthMode,
       classW: this.classW.slice(),
     };

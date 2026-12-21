@@ -2,6 +2,8 @@
 import { importSVG, svgSize, withSize } from './svgimport.js';
 import { imageMaps, importanceMap, autoSubject, resample, simplify, score } from './analysis.js';
 import { detect } from './detect.js';
+import { Editor } from './editor.js';
+import { toSVG } from './svg.js';
 
 const $ = (id) => document.getElementById(id);
 const els = {
@@ -548,6 +550,7 @@ function freshWorker() {
   worker = new Worker(new URL('./worker.js', import.meta.url), { type: 'module' });
   worker.onmessage = onWorkerMessage;
   hasFit = false;
+  pendingEdit = null;
 }
 
 /** Start over from the source: exact import for stroked SVGs, otherwise trace and fit the raster. */
@@ -600,6 +603,35 @@ function requestRefit() {
   worker.postMessage({ type: 'refit', id, opts: options() });
 }
 
+// ---------- brush editor ----------
+let pendingEdit = null;
+const editor = new Editor(document.getElementById('editorRoot'), {
+  // A plain edit: show it, make it the download, and make it the base for later re-fits.
+  onChange(model, lambdaMap, suppressMap) {
+    if (!source) return;
+    const { canvas } = source;
+    lastSVG = toSVG(model, canvas.width, canvas.height, { outW: source.outW, outH: source.outH });
+    showSVG(lastSVG);
+    worker?.postMessage({ type: 'setModel', id: -1, opts: options(), model, lambdaMap, suppressMap, refit: false });
+  },
+  // Simplify / detail brushes: re-fit the edited drawing with the painted maps.
+  onRefit(model, lambdaMap, suppressMap) {
+    pendingEdit = { model, lambdaMap, suppressMap };
+    if (!busy) sendEdit();
+  },
+});
+
+function sendEdit() {
+  if (!pendingEdit || !hasFit) return;
+  const { model, lambdaMap, suppressMap } = pendingEdit;
+  pendingEdit = null;
+  const id = ++jobId;
+  current = { id, t0: performance.now(), note: '', kind: 'edit' };
+  busy = true;
+  setStatus('Re-fitting the painted areas…');
+  worker.postMessage({ type: 'setModel', id, opts: options(), model, lambdaMap, suppressMap, refit: true });
+}
+
 function scheduleRefit() {
   clearTimeout(refitTimer);
   refitTimer = setTimeout(requestRefit, 120);
@@ -623,7 +655,7 @@ function onWorkerMessage(e) {
   if (m.type === 'progress') {
     showSVG(m.svg);
     const n = m.model.strokes.length;
-    const verb = current.kind === 'refit' ? 'Re-fitting' : 'Round';
+    const verb = current.kind === 'refit' || current.kind === 'edit' ? 'Re-fitting' : 'Round';
     setStatus(m.stage === 'init' ? `First guess: ${n} curves. Refining…` : `${verb} ${m.round}: ${n} curves`);
   }
   if (m.type === 'done') {
@@ -635,11 +667,13 @@ function onWorkerMessage(e) {
     els.err.getContext('2d').putImageData(new ImageData(new Uint8ClampedArray(m.errorMap), canvas.width, canvas.height), 0, 0);
     const regions = m.regions ? `\n${m.regions} color regions, ${m.borders} borders` : '';
     const widths = m.model.classW.length ? `\nWidths: ${m.model.classW.map((w) => w.toFixed(1)).join(', ')}` : '';
-    const what = current.kind === 'refit' ? 'Re-fitted' : current.kind === 'import' ? 'Imported' : 'Done';
+    editor.load(m.model, canvas.width, canvas.height, canvas, current.kind === 'fit' || current.kind === 'import');
+    const what = current.kind === 'refit' || current.kind === 'edit' ? 'Re-fitted' : current.kind === 'import' ? 'Imported' : 'Done';
     setStatus(`${what} in ${((performance.now() - current.t0) / 1000).toFixed(1)} s` +
       (current.note ? `\n${current.note}` : '') +
       `${regions}\n${m.strokes} curves, ${m.nodes} points\nMatch (IoU): ${(m.iou * 100).toFixed(1)}%${widths}`);
-    if (refitPending) requestRefit();
+    if (pendingEdit) sendEdit();
+    else if (refitPending) requestRefit();
   }
   if (m.type === 'error') {
     busy = false;
