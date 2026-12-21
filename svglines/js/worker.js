@@ -74,6 +74,8 @@ self.onmessage = (e) => {
       if (!state) throw new Error('Nothing to edit yet.');
       const f = state.fitter;
       Object.assign(f.opts, m.opts, { lambdaMap: m.lambdaMap || null, suppressMap: m.suppressMap || null });
+      // Border or importance brushes changed: trace the new target from here on.
+      if (m.target) f.setTarget({ T: new Float32Array(m.target.T), ink: new Uint8Array(m.target.ink), Wt: m.target.Wt ? new Float32Array(m.target.Wt) : null });
       state.cache = [{ lambda: f.opts.lambda, mode: f.opts.widthMode, model: m.model }];
       if (m.refit) done(id, refit(f, m.model, progress(id)), t0);
       else post(id, 'stored', {});

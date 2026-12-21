@@ -3,9 +3,12 @@
 #editor.empty .ed-stage, #editor.empty .ed-bar { opacity: 0.4; pointer-events: none; }
 #editor h2 { font-size: 15px; margin: 0 0 8px; }
 .ed-bar { display: flex; flex-wrap: wrap; gap: 8px 14px; align-items: center; font-size: 13px; }
-.ed-tools { display: inline-flex; border: 1px solid var(--accent); border-radius: 7px; overflow: hidden; }
+.ed-tools { display: inline-flex; flex-wrap: wrap; gap: 8px; }
+.ed-group { display: inline-flex; align-items: stretch; border: 1px solid var(--accent); border-radius: 7px; overflow: hidden; }
+.ed-group.hidden { display: none; }
+.ed-gname { font-size: 11px; text-transform: uppercase; letter-spacing: .04em; color: var(--muted, #666); background: #f3f1ec; padding: 8px 7px 0; border-right: 1px solid var(--line); }
 .ed-tools button { border: none; border-radius: 0; background: #fff; color: var(--accent); padding: 7px 11px; border-right: 1px solid var(--line); }
-.ed-tools button:last-child { border-right: none; }
+.ed-group button:last-child { border-right: none; }
 .ed-tools button.on { background: var(--accent); color: #fff; }
 .ed-bar > button { padding: 6px 10px; background: #fff; color: var(--accent); }
 .ed-bar input[type=number] { width: 64px; }
@@ -20,4 +23,5 @@
 .ed-nodes circle { fill: #fff; stroke: var(--accent); stroke-width: 1.2; vector-effect: non-scaling-stroke; }
 .ed-nodes circle.end { fill: #e0302f; stroke: #e0302f; }
 .ed-cursor { fill: none; stroke: #333; stroke-dasharray: 3 3; vector-effect: non-scaling-stroke; pointer-events: none; }
+.ed-cursor.noline { stroke: #dc2828; } .ed-live.line { stroke: #9628c8; opacity: 0.85; }
 .ed-cursor.simplify { stroke: #2f7de0; } .ed-cursor.detail { stroke: #e88c1e; } .ed-cursor.cell { stroke: #28aa5a; }

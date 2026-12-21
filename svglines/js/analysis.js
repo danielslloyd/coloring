@@ -145,6 +145,7 @@ export const IMPORTANCE_PARTS = [
   ['faces', 'Faces', 1],
   ['people', 'People', 0.8],
   ['subject', 'Subject box', 0.3],
+  ['brush', 'Your brush (Simplify / Detail)', 1],
 ];
 
 /** Heatmap: a floor of 0.1 plus the parts added by weight, capped at 1. */
@@ -155,7 +156,8 @@ export function combineImportance(parts, weights, W, H) {
     if (!p || !(w > 0)) continue;
     for (let i = 0; i < imp.length; i++) imp[i] += w * p[i];
   }
-  for (let i = 0; i < imp.length; i++) imp[i] = Math.min(1, imp[i]);
+  // The brush part is negative where Simplify was painted, so clamp at 0 too.
+  for (let i = 0; i < imp.length; i++) imp[i] = Math.max(0, Math.min(1, imp[i]));
   return imp;
 }
 
