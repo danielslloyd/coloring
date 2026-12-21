@@ -8,8 +8,10 @@ const STORE = 'svglines.borders.v2';
 export function loadInstances(fallback) {
   try {
     const saved = JSON.parse(localStorage.getItem(STORE));
-    if (Array.isArray(saved) && saved.length && saved.every((s) => METHODS[s.method])) {
-      return saved.map((s) => Object.assign(newInstance(s.method, s.params, s.weight), { on: s.on !== false }));
+    // Methods that no longer exist (such as Unlimited-SVG) are dropped.
+    const known = Array.isArray(saved) ? saved.filter((s) => METHODS[s.method]) : [];
+    if (known.length) {
+      return known.map((s) => Object.assign(newInstance(s.method, s.params, s.weight), { on: s.on !== false }));
     }
   } catch { /* fall through */ }
   return fallback();

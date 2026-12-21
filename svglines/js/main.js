@@ -1,6 +1,6 @@
 // UI for the raster-to-SVG fitter.
 import { importSVG, svgSize, withSize } from './svgimport.js';
-import { imageMaps, importanceParts, combineImportance, IMPORTANCE_PARTS, autoSubject, resample, score } from './analysis.js';
+import { imageMaps, importanceParts, combineImportance, IMPORTANCE_PARTS, autoSubject, resample } from './analysis.js';
 import { BorderEngine, METHODS, DEFAULT_INSTANCES, describe, mapImage } from './borders.js';
 import { bordersUI, loadInstances } from './bordersui.js';
 import { voteTarget } from './target.js';
@@ -13,14 +13,13 @@ const els = {
   file: $('file'), drop: $('drop'), sample: $('sample'), run: $('run'), download: $('download'),
   status: $('status'), orig: $('orig'), err: $('err'), fit: $('fit'), ghostCanvas: $('ghostCanvas'),
   origLayer: $('origLayer'), underLayer: $('underLayer'), underOpacity: $('underOpacity'),
-  modelOpts: $('modelOpts'), borderList: $('borderList'), addMethod: $('addMethod'), addBtn: $('addBtn'),
+  borderList: $('borderList'), addMethod: $('addMethod'), addBtn: $('addBtn'),
   widthMode: $('widthMode'), widthInputs: $('widthInputs'), w1: $('w1'), w2: $('w2'),
   lambda: $('lambda'), lambdaOut: $('lambdaOut'), effort: $('effort'), maxDim: $('maxDim'), invert: $('invert'),
   imageType: $('imageType'), colorOpts: $('colorOpts'),
-  bwMin: $('bwMin'), bwMax: $('bwMax'), modelStatus: $('modelStatus'), serverUrl: $('serverUrl'), temp: $('temp'),
-  downloadColor: $('downloadColor'), stopModel: $('stopModel'),
+  bwMin: $('bwMin'), bwMax: $('bwMax'),
   overlay: $('origOverlay'), boost: $('boost'), boostOut: $('boostOut'), tolerance: $('tolerance'), tolOut: $('tolOut'), floor: $('floor'), floorOut: $('floorOut'), lineW: $('lineW'), lineWOut: $('lineWOut'), importanceList: $('importanceList'),
-  detectOn: $('detectOn'), showImportance: $('showImportance'), rerunModel: $('rerunModel'),
+  detectOn: $('detectOn'), showImportance: $('showImportance'), restart: $('restart'),
 };
 
 let source = null;   // { canvas, name, outW, outH, drawable, w, h, svgText }
@@ -32,11 +31,9 @@ let hasFit = false;      // worker holds a fit that can be re-fitted
 let refitPending = false;
 let refitTimer = 0;
 let rerunTimer = 0;
-let modelNote = '';     // how the color SVG was made (or why it wasn't)
-let colorSVG = null;    // color SVG from the local model, for download
+let prepNoteText = '';  // what the importance stage found, for the status line
 let lastFile = null;    // the file as loaded, so switching image type can start over from it
-let loadSeq = 0;        // bumps on every load, so a slow model reply for an older file is dropped
-let modelCtrl = null;   // aborts the running model request
+let loadSeq = 0;        // bumps on every load, so a slow analysis of an older file is dropped
 let analysis = null;    // maps, boxes and importance of the color image being worked on
 let userSubject = null; // { name, box } a subject box the user dragged, in analysis pixels
 const ANALYSIS_SIZE = 800;
@@ -57,14 +54,12 @@ function updateLambda() { els.lambdaOut.textContent = lambdaValue().toFixed(1); 
 async function loadImageFile(blob, name) {
   const isSVG = blob.type === 'image/svg+xml' || /\.svg$/i.test(name || '');
   let svgText = null, size = null;
-  modelNote = '';
-  colorSVG = null;
+  prepNoteText = '';
   lastFile = { blob, name };
   if (userSubject && userSubject.name !== name) userSubject = null;
   analysis = null;
   drawOverlay();
   const seq = ++loadSeq;
-  modelCtrl?.abort();
   layers.clear();
   if (!isSVG && els.imageType.value === 'color') {
     const img = await decodeImage(blob);
@@ -76,97 +71,9 @@ async function loadImageFile(blob, name) {
     full.getContext('2d').drawImage(img, 0, 0, full.width, full.height);
     const input = await analyze(img, full, name, seq);
     if (!input) return; // another image was loaded meanwhile
-    modelNote = prepNote().replace(/^\n/, '');
-    engineModel = null;
-    if (modelWanted()) {
-      // Unlimited-SVG is one of the border methods: its drawing gets traced like the others.
-      const svg = await colorSVGFromModel(input, img, name);
-      if (seq !== loadSeq) return;
-      if (svg) {
-        colorSVG = svg;
-        engineModel = await decodeImage(new Blob([withSize(svg, full.width, full.height)], { type: 'image/svg+xml' }));
-        if (seq !== loadSeq) return;
-      }
-    }
+    prepNoteText = prepNote().replace(/^\n/, '');
   }
   return loadImageFile2(blob, name, isSVG);
-}
-
-/**
- * Send an image to the local Unlimited-SVG server. Returns the color SVG text, or null when the
- * server is not running (then the region pipeline works on the image's own colors).
- */
-async function colorSVGFromModel(input, img, name) {
-  const status = await checkModel();
-  if (!status?.ready) {
-    modelNote = (status?.error ? `Local model error: ${status.error}` : 'Local model not running, so borders come from the image colors') + prepNote();
-    return null;
-  }
-  try {
-    setStatus(`${name}: generating a color SVG with the local model…`);
-    const t0 = performance.now();
-    const ctrl = new AbortController();
-    modelCtrl = ctrl;
-    let latest = null, final = null, stoppedByUser = false;
-    els.fit.innerHTML = '';
-    els.err.getContext('2d').clearRect(0, 0, els.err.width, els.err.height);
-    els.stopModel.classList.remove('hidden');
-    els.stopModel.onclick = () => { stoppedByUser = true; ctrl.abort(); };
-    try {
-      const res = await fetch(serverUrl() + '/svg', {
-        method: 'POST', headers: { 'Content-Type': 'application/json' }, signal: ctrl.signal,
-        body: JSON.stringify({ image: input.toDataURL('image/png'), temperature: Number(els.temp.value) || 0, stream: true }),
-      });
-      if (!res.ok) {
-        const data = await res.json().catch(() => ({}));
-        throw new Error(data.error || `HTTP ${res.status}`);
-      }
-      // Newline-delimited JSON: partial SVGs while the model writes, then the final one.
-      const reader = res.body.getReader();
-      const dec = new TextDecoder();
-      let buf = '';
-      for (;;) {
-        const { value, done } = await reader.read();
-        if (done) break;
-        buf += dec.decode(value, { stream: true });
-        let nl;
-        while ((nl = buf.indexOf('\n')) >= 0) {
-          const line = buf.slice(0, nl).trim();
-          buf = buf.slice(nl + 1);
-          if (!line) continue;
-          const msg = JSON.parse(line);
-          if (msg.error) throw new Error(msg.error);
-          if (msg.svg) final = msg;
-          else if (msg.partial) {
-            latest = msg.partial;
-            drawPreview(latest);
-            setStatus(`${name}: the local model is drawing… ${countShapes(latest)} shapes after ${Math.round(msg.seconds)} s`);
-          }
-        }
-      }
-    } catch (err) {
-      if (!(stoppedByUser && err.name === 'AbortError')) throw err;
-    } finally {
-      if (modelCtrl === ctrl) { modelCtrl = null; els.stopModel.classList.add('hidden'); }
-    }
-    const secs = ((performance.now() - t0) / 1000).toFixed(0);
-    if (stoppedByUser) {
-      if (!latest) throw new Error('stopped before it drew anything');
-      modelNote = `Stopped the local model after ${secs} s and used the ${countShapes(latest)} shapes it had drawn` + prepNote();
-      modelNote += await scoreNote(latest);
-      return latest;
-    }
-    if (!final) throw new Error('the server closed the connection');
-    modelNote = `Color SVG from local model in ${secs} s, ${countShapes(final.svg)} shapes` +
-      (final.stopped === 'loop' ? ' (it started repeating itself, so the repeats were cut off)' :
-       final.stopped === 'length' ? ' (it hit the length limit, so parts may be missing)' : '') + prepNote();
-    modelNote += await scoreNote(final.svg);
-    return final.svg;
-  } catch (err) {
-    if (err.name === 'AbortError') return null; // superseded by another image
-    modelNote = `Local model failed (${err.message}), so borders come from the image colors` + prepNote();
-    return null;
-  }
 }
 
 async function decodeImage(blob) {
@@ -183,7 +90,7 @@ async function decodeImage(blob) {
 
 /**
  * Importance stage: edges, sharpness, faces, people and the subject box, combined into an
- * importance map. Returns the full-size canvas (for the model), or null if superseded.
+ * importance map. Returns the full-size canvas, or null if superseded.
  */
 async function analyze(img, full, name, seq) {
   const s = Math.min(1, ANALYSIS_SIZE / Math.max(img.naturalWidth, img.naturalHeight));
@@ -207,7 +114,7 @@ async function analyze(img, full, name, seq) {
   an.parts = importanceParts(maps, W, H, an);
   an.parts.brush = brushPart(W, H);
   an.importance = combineImportance(an.parts, importanceWeights(), W, H);
-  els.rerunModel.classList.remove('hidden');
+  els.restart.classList.remove('hidden');
   const input = full;
   if (seq !== loadSeq) return null;
   analysis = an;
@@ -233,33 +140,6 @@ function prepNote() {
   return parts.length ? '\n' + parts.join('; ') : '';
 }
 
-const fmtScore = (sc) => `ΔE ${sc.colorError.toFixed(1)}` + (sc.subjectColorError != null ? ` (subject ${sc.subjectColorError.toFixed(1)})` : '') +
-  `, edge match ${(sc.edgeMatch * 100).toFixed(0)}%`;
-
-/** Score a color SVG against the original photo. */
-async function scoreNote(svg) {
-  if (!analysis) return '';
-  try {
-    const { W, H } = analysis;
-    const url = URL.createObjectURL(new Blob([withSize(svg, W, H)], { type: 'image/svg+xml' }));
-    const im = new Image();
-    im.src = url;
-    await im.decode();
-    URL.revokeObjectURL(url);
-    const c = document.createElement('canvas');
-    c.width = W; c.height = H;
-    const g = c.getContext('2d', { willReadFrequently: true });
-    g.fillStyle = '#fff'; g.fillRect(0, 0, W, H);
-    g.drawImage(im, 0, 0, W, H);
-    analysis.score = score(analysis.rgba, g.getImageData(0, 0, W, H).data, W, H, { subject: analysis.subject, maps: analysis.maps });
-    console.info('Model SVG vs original:', analysis.score);
-    return `\nModel SVG vs original photo: ${fmtScore(analysis.score)}`;
-  } catch (err) {
-    console.warn('Scoring failed', err);
-    return '';
-  }
-}
-
 // ---------- layers: every stage's picture, viewable in the Original panel and under the fit
 const layers = new Map(); // name -> canvas at the layer's own size
 
@@ -278,7 +158,6 @@ const LAYER_NAMES = [
   ['original', 'Original'],
   ...IMPORTANCE_PARTS.map(([k, label]) => ['imp:' + k, 'Importance: ' + label]),
   ['importance', 'Importance: heatmap'],
-  ['model', 'Unlimited-SVG drawing'],
   ['votes', 'Borders: all traces by weight'],
   ['weight', 'Fit: loss weight'],
   ['target', 'Fit: target'],
@@ -441,43 +320,6 @@ els.overlay.addEventListener('pointerup', () => {
   setStatus('Subject box moved: re-fitting with the new importance…');
 });
 
-const countShapes = (svg) => (svg.match(/<(path|rect|circle|ellipse|polygon|polyline|line)\b/g) || []).length;
-
-let previewBusy = false;
-/** Show a partial color SVG (the Model SVG layer) while the model is still writing it. */
-async function drawPreview(svg) {
-  if (previewBusy) return; // drop frames rather than queue them
-  previewBusy = true;
-  const url = URL.createObjectURL(new Blob([svg], { type: 'image/svg+xml' }));
-  try {
-    const im = new Image();
-    im.src = url;
-    await im.decode();
-    setLayer('model', im);
-    if (els.origLayer.value !== 'model') { els.origLayer.value = 'model'; refreshLayers(); }
-  } catch {
-    // a partial that doesn't render; the next one will
-  } finally {
-    URL.revokeObjectURL(url);
-    previewBusy = false;
-  }
-}
-
-const serverUrl = () => els.serverUrl.value.trim().replace(/\/+$/, '');
-
-async function checkModel() {
-  try {
-    const res = await fetch(serverUrl() + '/health', { signal: AbortSignal.timeout(1500) });
-    const s = await res.json();
-    els.modelStatus.textContent = s.ready ? 'Local model: ready' : s.error ? 'Local model: error (see server window)' : 'Local model: loading…';
-    els.modelStatus.className = 'modelStatus ' + (s.ready ? 'ok' : 'off');
-    return s;
-  } catch {
-    els.modelStatus.textContent = 'Local model: not running (photos will use their own colors)';
-    els.modelStatus.className = 'modelStatus off';
-    return null;
-  }
-}
 
 async function loadImageFile2(blob, name, isSVG) {
   let svgText = null, size = null;
@@ -514,8 +356,6 @@ function setSource(drawable, w, h, name, svgText = null) {
   source = { canvas, name, outW: w, outH: h, drawable, w, h, svgText };
   layers.delete('clusters'); layers.delete('borders');
   if (!layers.has('original')) layers.set('original', canvas);
-  if (colorSVG && svgText === colorSVG) layers.set('model', canvas);
-  if (els.origLayer.value === 'model') els.origLayer.value = 'original'; // back to the photo once the model is done
   refreshLayers();
   els.err.width = cw; els.err.height = ch;
   els.err.getContext('2d').clearRect(0, 0, cw, ch);
@@ -645,7 +485,7 @@ async function run() {
     }
   }
   msg.type ??= 'fit';
-  if (els.imageType.value === 'color') note = modelNote || (source.svgText ? 'Borders from the SVG\'s colors' : '');
+  if (els.imageType.value === 'color') note = prepNoteText || (source.svgText ? 'Borders from the SVG\'s colors' : '');
   const transfer = [img.data.buffer];
   if (built) {
     msg.target = built.target;
@@ -653,7 +493,6 @@ async function run() {
     note = [note, built.note].filter(Boolean).join('\n');
   }
   current = { id: msg.id, t0: msg.t0, note, kind: msg.type };
-  els.downloadColor.classList.toggle('hidden', !((source.svgText || colorSVG) && els.imageType.value === 'color'));
   busy = true;
   els.download.disabled = true;
   setStatus(msg.type === 'import' ? 'Importing…' : 'Fitting…');
@@ -662,12 +501,10 @@ async function run() {
 
 // ---------- borders: method instances, their traces, votes and the fit target ----------
 const engine = new BorderEngine();
-let engineModel = null; // the Unlimited-SVG drawing (decoded image), when a model instance ran
 const instances = loadInstances(DEFAULT_INSTANCES);
-const modelWanted = () => instances.some((i) => i.on && i.method === 'model' && i.weight > 0);
 let hovered = null;
 const bui = bordersUI(els.borderList, instances, {
-  onChange() { updateModelOpts(); scheduleRerun(); },
+  onChange() { scheduleRerun(); },
   onHover(inst) { hovered = inst; refreshLayers(); },
 });
 for (const [k, m] of Object.entries(METHODS)) {
@@ -735,12 +572,6 @@ for (const [k, label] of IMPORTANCE_PARTS) {
   els.importanceList.append(r);
 }
 
-function updateModelOpts() {
-  const has = instances.some((i) => i.method === 'model');
-  els.modelOpts.classList.toggle('hidden', !has);
-  if (has && els.imageType.value === 'color') checkModel();
-}
-
 const nextFrame = () => new Promise((r) => requestAnimationFrame(() => setTimeout(r)));
 
 /** Trace every instance that's on, add the votes up and turn them into the fit target. */
@@ -752,14 +583,6 @@ async function bordersTarget(canvas) {
     engine.reset(rgba, W, H, imp);
     engine.srcCanvas = canvas;
   }
-  if (engineModel && !engine.model) {
-    const c = document.createElement('canvas');
-    c.width = W; c.height = H;
-    const g = c.getContext('2d', { willReadFrequently: true });
-    g.fillStyle = '#fff'; g.fillRect(0, 0, W, H);
-    g.drawImage(engineModel, 0, 0, W, H);
-    engine.setModel(g.getImageData(0, 0, W, H).data);
-  }
   const lines = [];
   for (const inst of instances) {
     const use = inst.on && inst.weight > 0;
@@ -769,7 +592,7 @@ async function bordersTarget(canvas) {
     const t = engine.trace(inst);
     layers.set('trace:' + inst.id, mapCanvas(t.trace, W, H, 1));
     if (t.labels) layers.set('regions:' + inst.id, regionsCanvas(t.labels, t.colors, W, H));
-    if (use) lines.push(`${describe(inst)} ×${inst.weight}: ` + (t.missing ? 'no model drawing' : (t.regions ? `${t.regions} regions, ` : '') + `${(t.ms / 1000).toFixed(1)} s`));
+    if (use) lines.push(`${describe(inst)} ×${inst.weight}: ` + (t.regions ? `${t.regions} regions, ` : '') + `${(t.ms / 1000).toFixed(1)} s`);
   }
   const votes = engine.votes(instances);
   // The border brushes: "Line here" adds a trace of its own weight; "No line" drops all traces.
@@ -962,7 +785,6 @@ function updateImageType() {
   els.colorOpts.classList.toggle('hidden', els.imageType.value !== 'color');
   editor.setColorMode(els.imageType.value === 'color' && !source?.svgText);
   drawOverlay();
-  updateModelOpts();
 }
 function scheduleRerun() {
   clearTimeout(rerunTimer);
@@ -970,7 +792,7 @@ function scheduleRerun() {
 }
 els.imageType.addEventListener('change', () => {
   updateImageType();
-  // A raster may need to go through the local model now, so start over from the file.
+  // A raster gets the importance stage in color mode, so start over from the file.
   if (lastFile && source?.name === lastFile.name) loadImageFile(lastFile.blob, lastFile.name).catch(fail);
   else scheduleRerun();
 });
@@ -981,18 +803,8 @@ els.bwMin.addEventListener('change', scheduleRerun);
   for (const r of [els.boost, els.tolerance, els.floor, els.lineW]) { r.addEventListener('input', show); r.addEventListener('change', scheduleRerun); }
 }
 els.bwMax.addEventListener('change', scheduleRerun);
-els.serverUrl.addEventListener('change', checkModel);
 els.showImportance.addEventListener('change', drawOverlay);
-els.rerunModel.addEventListener('click', () => { if (lastFile) loadImageFile(lastFile.blob, lastFile.name).catch(fail); });
-els.downloadColor.addEventListener('click', () => {
-  const text = colorSVG || source?.svgText;
-  if (!text) return;
-  const a = document.createElement('a');
-  a.href = URL.createObjectURL(new Blob([text], { type: 'image/svg+xml' }));
-  a.download = (source?.name || 'drawing').replace(/\.[^.]+$/, '') + '-color.svg';
-  a.click();
-  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
-});
+els.restart.addEventListener('click', () => { if (lastFile) loadImageFile(lastFile.blob, lastFile.name).catch(fail); });
 els.run.addEventListener('click', run);
 els.download.addEventListener('click', download);
 els.widthMode.addEventListener('change', () => { updateWidthInputs(); scheduleRefit(); });

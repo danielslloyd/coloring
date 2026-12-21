@@ -49,7 +49,7 @@ Hover a part to see it over the image. Importance makes lines matter more in the
 
 A list of method copies. **Add** a method, click its name for its settings, ⧉ to copy it with different settings, ✕ to remove it, and set its weight. Hovering a copy shows its trace in red. Each copy draws its own lines (its **trace**, 0..1 per pixel):
 
-- Region methods label pixels and trace the borders between regions, each border as strong as the color contrast across it (differences under ~6 ΔE count for nothing): *Palette*, *k-means color + position*, *SLIC superpixels*, *Felzenszwalb*, the simplify filters *Guided*, *Kuwahara*, *Mean shift* and *Bilateral* (the image smoothed more where importance is low, then its flattened colors), and *Unlimited-SVG* (its drawing, on your own GPU through `server/`, off by default). *Only where the image has an edge* drops borders on a weak image gradient.
+- Region methods label pixels and trace the borders between regions, each border as strong as the color contrast across it (differences under ~6 ΔE count for nothing): *Palette*, *k-means color + position*, *SLIC superpixels*, *Felzenszwalb*, the simplify filters *Guided*, *Kuwahara*, *Mean shift* and *Bilateral* (the image smoothed more where importance is low, then its flattened colors). *Only where the image has an edge* drops borders on a weak image gradient.
 - Edge methods draw lines directly: *Canny*, *XDoG*, and *Multi-scale edges* (major outlines that survive heavy blur).
 
 ### 3. From traces to the fit (`js/target.js`, `js/fitter.js`)
@@ -95,7 +95,6 @@ Drawn and moved curves are **locked** (shown in purple): re-fits never move, mer
 - `js/borders.js`, `js/bordersui.js`: border method copies, their traces, and the list in the page
 - `js/target.js`: traces to the fit target (centerline, widths, loss weights)
 - `js/detect.js`: face and person detection with MediaPipe Tasks
-- `server/`: optional local Unlimited-SVG server (Python, NVIDIA GPU)
 - `js/svgimport.js`: SVG import (path parsing, arcs to cubics, shapes, transforms)
 - `js/editor.js`, `editor.css`: the brush editor
 - `js/svg.js`: SVG export, which joins curves into longer paths where they continue smoothly

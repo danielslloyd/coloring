@@ -48,17 +48,12 @@ figcaption { font-size: 13px; font-weight: 600; margin-bottom: 8px; display: fle
 @media (max-width: 800px) { main { grid-template-columns: 1fr; } .controls { position: static; } }
 .col { display: flex; flex-direction: column; gap: 6px; align-items: stretch; }
 #colorOpts { margin-top: 6px; }
-.model { border-top: 1px solid var(--line); padding-top: 8px; display: flex; flex-direction: column; gap: 6px; }
-.modelStatus { font-size: 12px; }
-.modelStatus.ok { color: #1d7a3a; }
-.modelStatus.off { color: var(--muted); }
 input[type=text] { font: inherit; font-size: 12px; padding: 4px 6px; border: 1px solid var(--line); border-radius: 6px; flex: 1; min-width: 0; }
 
 .stack { position: relative; display: flex; max-width: 100%; max-height: 100%; }
 #origOverlay { position: absolute; inset: 0; width: 100%; height: 100%; max-width: none; max-height: none; cursor: move; touch-action: none; }
 .layerSelect { font-size: 12px; padding: 1px 4px; }
 #underOpacity { width: 70px; vertical-align: middle; }
-.model + .model { margin-top: 8px; }
 
 /* Color-image stages: Importance and Borders. */
 .stage { display: flex; flex-direction: column; gap: 6px; padding: 8px 0; border-top: 1px solid #e5e2dc; }
