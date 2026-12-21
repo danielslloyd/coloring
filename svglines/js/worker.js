@@ -50,7 +50,7 @@ self.onmessage = (e) => {
         post(id, 'stage', { msg: 'Finding color regions…' });
         target = colorTarget(pixels, m.width, m.height, m.opts.color);
         info = { regions: target.regions, borders: target.borders };
-        post(id, 'target', { ...info, T: target.T.buffer.slice(0) });
+        post(id, 'target', { ...info, T: target.T.buffer.slice(0), labels: target.labels.buffer.slice(0) });
       } else {
         target = prepareTarget(pixels, m.width, m.height, m.opts);
       }
