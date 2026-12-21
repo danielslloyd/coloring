@@ -17,8 +17,7 @@ const els = {
   imageType: $('imageType'), colorOpts: $('colorOpts'), merge: $('merge'), mergeOut: $('mergeOut'),
   bwMin: $('bwMin'), bwMax: $('bwMax'), modelStatus: $('modelStatus'), serverUrl: $('serverUrl'), temp: $('temp'),
   downloadColor: $('downloadColor'), stopModel: $('stopModel'),
-  overlay: $('origOverlay'), simplifyOn: $('simplifyOn'), simplifyMethod: $('simplifyMethod'),
-  clusterMethod: $('clusterMethod'), clusterCount: $('clusterCount'), edgeMethod: $('edgeMethod'), simplifyStrength: $('simplifyStrength'),
+  overlay: $('origOverlay'), clusterCount: $('clusterCount'), groupAgree: $('groupAgree'), lineAgree: $('lineAgree'), simplifyStrength: $('simplifyStrength'),
   detectOn: $('detectOn'), showImportance: $('showImportance'), rerunModel: $('rerunModel'),
 };
 
@@ -76,12 +75,32 @@ async function loadImageFile(blob, name) {
     const input = await analyze(img, full, name, seq);
     if (!input) return; // another image was loaded meanwhile
     modelNote = prepNote().replace(/^\n/, '');
-    if (els.useModel.checked) {
+    if (els.useModel.checked && ensembleWeight('ensSimplify', 'model') > 0) {
       const svg = await colorSVGFromModel(input, img, name);
       if (seq !== loadSeq) return;
       if (svg) {
         colorSVG = svg;
-        return loadImageFile2(new Blob([svg], { type: 'image/svg+xml' }), name, true);
+        // The model is one of the simplifiers: its drawing joins the others' average by weight.
+        const { acc, wsum, sw, sh } = analysis.simp;
+        const drawn = await decodeImage(new Blob([withSize(svg, sw, sh)], { type: 'image/svg+xml' }));
+        if (seq !== loadSeq) return;
+        const c = document.createElement('canvas');
+        c.width = sw; c.height = sh;
+        const cg = c.getContext('2d', { willReadFrequently: true });
+        cg.fillStyle = '#fff'; cg.fillRect(0, 0, sw, sh);
+        cg.drawImage(drawn, 0, 0, sw, sh);
+        const px = cg.getImageData(0, 0, sw, sh).data;
+        const wm = ensembleWeight('ensSimplify', 'model');
+        const all = Float32Array.from(acc);
+        for (let i = 0; i < all.length; i++) all[i] += px[i] * wm;
+        const blended = blendCanvas(all, wsum + wm, sw, sh);
+        analysis.simp.labels.push('Unlimited-SVG');
+        analysis.simplified = true;
+        analysis.inputScore = scoreCanvas(analysis, blended);
+        setLayer('simplified', blended);
+        modelNote += '\nSimplified blend' + (wsum ? ` (${analysis.simp.labels.join(' + ')})` : '') + ` vs original: ${fmtScore(analysis.inputScore)}`;
+        const b = await new Promise((r) => blended.toBlob(r, 'image/png'));
+        return loadImageFile2(b, name, false);
       }
     }
     if (analysis?.simplified) {
@@ -208,13 +227,13 @@ async function analyze(img, full, name, seq) {
   els.rerunModel.classList.remove('hidden');
   let input = full;
   an.simplified = false;
-  if (els.simplifyOn.checked) {
-    const method = els.simplifyMethod.value;
-    setStatus(`${name}: simplifying the background (${method})…`);
-    await new Promise(requestAnimationFrame);
-    // The slower filters run at the size they will be used at: the fit's working size, or
-    // 1024 px for the model. The guided filter is cheap enough for the full canvas.
-    const cap = method === 'guided' ? Infinity : els.useModel.checked ? 1024 : Math.max(100, Number(els.maxDim.value) || 800);
+  // Simplification ensemble: every checked filter runs at the size it will be used at (the
+  // fit's working size, or 1024 px for the model) and the results are averaged by weight.
+  // The model, when it's on, joins the average later (see loadImageFile).
+  const filters = ensemble('ensSimplify').filter((f) => f.m !== 'model');
+  const modelW = els.useModel.checked ? ensembleWeight('ensSimplify', 'model') : 0;
+  if (filters.length || modelW) {
+    const cap = modelW ? 1024 : Math.max(100, Number(els.maxDim.value) || 800);
     const s = Math.min(1, cap / Math.max(full.width, full.height));
     let src = full;
     if (s < 1) {
@@ -226,26 +245,26 @@ async function analyze(img, full, name, seq) {
     const id = src.getContext('2d', { willReadFrequently: true }).getImageData(0, 0, sw, sh);
     const imp = resample(an.importance, W, H, sw, sh);
     const strength = Number(els.simplifyStrength.value);
+    const t = new Float32Array(sw * sh);
+    for (let i = 0; i < t.length; i++) t[i] = strength * (1 - imp[i]);
+    const acc = new Float32Array(sw * sh * 4);
+    let wsum = 0;
     const t0 = performance.now();
-    let out;
-    if (method === 'guided') out = simplify(id.data, sw, sh, imp, strength);
-    else {
-      const t = new Float32Array(sw * sh);
-      for (let i = 0; i < t.length; i++) t[i] = strength * (1 - imp[i]);
-      out = method === 'kuwahara' ? kuwahara(id.data, sw, sh, t) : method === 'bilateral' ? bilateral(id.data, sw, sh, t) : meanShift(id.data, sw, sh, t);
+    for (const f of filters) {
+      setStatus(`${name}: simplifying (${f.label})…`);
+      await new Promise(requestAnimationFrame);
+      if (seq !== loadSeq) return null;
+      const out = f.m === 'guided' ? simplify(id.data, sw, sh, imp, strength) :
+        f.m === 'kuwahara' ? kuwahara(id.data, sw, sh, t) :
+        f.m === 'bilateral' ? bilateral(id.data, sw, sh, t) : meanShift(id.data, sw, sh, t);
+      for (let i = 0; i < acc.length; i++) acc[i] += out[i] * f.w;
+      wsum += f.w;
     }
+    an.simp = { acc, wsum, sw, sh, src, labels: filters.map((f) => f.label) };
     an.simplifyMs = Math.round(performance.now() - t0);
-    an.simplifyMethod = method;
-    input = document.createElement('canvas');
-    input.width = sw; input.height = sh;
-    input.getContext('2d').putImageData(new ImageData(out, sw, sh), 0, 0);
-    an.simplified = true;
-    // How much the simplification itself changes the picture, at the an size.
-    const small = document.createElement('canvas');
-    small.width = W; small.height = H;
-    const sg = small.getContext('2d', { willReadFrequently: true });
-    sg.drawImage(input, 0, 0, W, H);
-    an.inputScore = score(rgba, sg.getImageData(0, 0, W, H).data, W, H, { subject: an.subject, maps });
+    input = wsum ? blendCanvas(acc, wsum, sw, sh) : src;
+    an.simplified = wsum > 0;
+    if (an.simplified) an.inputScore = scoreCanvas(an, input);
   }
   if (seq !== loadSeq) return null;
   analysis = an;
@@ -254,12 +273,44 @@ async function analyze(img, full, name, seq) {
   return input;
 }
 
+/** An averaged RGBA sum as a canvas. */
+function blendCanvas(acc, wsum, w, h) {
+  const px = new Uint8ClampedArray(w * h * 4);
+  for (let i = 0; i < px.length; i++) px[i] = acc[i] / wsum;
+  for (let i = 3; i < px.length; i += 4) px[i] = 255;
+  const c = document.createElement('canvas');
+  c.width = w; c.height = h;
+  c.getContext('2d').putImageData(new ImageData(px, w, h), 0, 0);
+  return c;
+}
+
+/** Score a canvas against the original at the analysis size. */
+function scoreCanvas(an, canvas) {
+  const small = document.createElement('canvas');
+  small.width = an.W; small.height = an.H;
+  const sg = small.getContext('2d', { willReadFrequently: true });
+  sg.drawImage(canvas, 0, 0, an.W, an.H);
+  return score(an.rgba, sg.getImageData(0, 0, an.W, an.H).data, an.W, an.H, { subject: an.subject, maps: an.maps });
+}
+
+/** Checked methods of an ensemble with weight above 0: [{m, w, label}]. */
+function ensemble(id) {
+  return [...document.querySelectorAll(`#${id} input[type=checkbox][data-m]`)]
+    .filter((c) => c.checked)
+    .map((c) => ({ m: c.dataset.m, w: ensembleWeight(id, c.dataset.m), label: c.parentElement.textContent.trim() }))
+    .filter((f) => f.w > 0);
+}
+
+function ensembleWeight(id, m) {
+  return Number(document.querySelector(`#${id} input[data-w="${m}"]`)?.value) || 0;
+}
+
 function prepNote() {
   if (!analysis) return '';
   const parts = [];
   if (analysis.faces.length || analysis.people.length) parts.push(`${analysis.faces.length} face${analysis.faces.length === 1 ? '' : 's'}, ${analysis.people.length} ${analysis.people.length === 1 ? 'person' : 'people'} found`);
   else if (analysis.detectError) parts.push('face detection unavailable');
-  if (analysis.simplified) parts.push(`input simplified by ${analysis.simplifyMethod} in ${(analysis.simplifyMs / 1000).toFixed(1)} s (changes the picture by ${fmtScore(analysis.inputScore)})`);
+  if (analysis.simplified) parts.push(`simplified by ${analysis.simp.labels.join(' + ')} in ${(analysis.simplifyMs / 1000).toFixed(1)} s (changes the picture by ${fmtScore(analysis.inputScore)})`);
   return parts.length ? '\n' + parts.join('; ') : '';
 }
 
@@ -564,9 +615,11 @@ function options() {
       mergeDelta: Number(els.merge.value),
       minWidth: Number(els.bwMin.value) > 0 ? Number(els.bwMin.value) : undefined,
       maxWidth: Number(els.bwMax.value) > 0 ? Number(els.bwMax.value) : undefined,
-      method: els.clusterMethod.value,
+      groups: ensemble('ensGroups').map(({ m, w }) => ({ m, w })),
+      groupAgree: Number(els.groupAgree.value),
       k: Number(els.clusterCount.value) || 16,
-      edges: els.edgeMethod.value,
+      lines: ensemble('ensLines').map(({ m, w }) => ({ m, w })),
+      lineAgree: Number(els.lineAgree.value),
     },
   };
 }
@@ -787,8 +840,13 @@ els.imageType.addEventListener('change', () => {
   else scheduleRerun();
 });
 els.merge.addEventListener('input', () => { els.mergeOut.textContent = els.merge.value; scheduleRerun(); });
-for (const el of [els.clusterMethod, els.clusterCount, els.edgeMethod]) el.addEventListener('change', scheduleRerun);
-for (const el of [els.simplifyMethod, els.simplifyStrength]) el.addEventListener('change', () => { if (lastFile) loadImageFile(lastFile); });
+// Groups and lines re-run the fit; simplification starts over from the file.
+for (const id of ['ensGroups', 'ensLines']) $(id).addEventListener('change', scheduleRerun);
+for (const el of [els.clusterCount, els.groupAgree, els.lineAgree]) el.addEventListener('change', scheduleRerun);
+for (const el of [$('ensSimplify'), els.simplifyStrength]) el.addEventListener('change', (e) => {
+  if (e.target === els.useModel || e.target.closest?.('#modelOpts')) return;
+  if (lastFile) loadImageFile(lastFile.blob, lastFile.name);
+});
 els.bwMin.addEventListener('change', scheduleRerun);
 els.bwMax.addEventListener('change', scheduleRerun);
 els.serverUrl.addEventListener('change', checkModel);

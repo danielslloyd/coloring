@@ -30,20 +30,25 @@
         <div id="colorOpts" class="hidden col">
           <label class="col">Merge similar colors <output id="mergeOut"></output>
             <input type="range" id="merge" min="0" max="30" step="0.5" value="8"></label>
-          <label>Group colors by <select id="clusterMethod">
-            <option value="palette">Palette (exact colors)</option>
-            <option value="kmeansxy">k-means color + position</option>
-            <option value="slic">SLIC superpixels</option>
-            <option value="felzenszwalb">Felzenszwalb (detail-adaptive)</option>
-          </select></label>
-          <label>Groups <input type="number" id="clusterCount" min="2" max="64" step="1" value="16"></label>
-          <small>Groups: colors for k-means; ×50 superpixels for SLIC; more groups means finer Felzenszwalb regions.</small>
-          <label>Lines from <select id="edgeMethod">
-            <option value="borders">Region borders</option>
-            <option value="agree">Borders the image agrees with</option>
-            <option value="canny">Canny edges</option>
-            <option value="xdog">XDoG ink drawing</option>
-          </select></label>
+          <div class="ens" id="ensGroups">
+            <div class="ensHead">Group colors by <span>weight</span></div>
+            <div class="ensRow"><label class="inline"><input type="checkbox" data-m="palette"> Palette (exact colors)</label><input type="range" data-w="palette" min="0" max="2" step="0.1" value="1" title="Weight"></div>
+            <div class="ensRow"><label class="inline"><input type="checkbox" data-m="kmeansxy"> k-means color + position</label><input type="range" data-w="kmeansxy" min="0" max="2" step="0.1" value="1" title="Weight"></div>
+            <div class="ensRow"><label class="inline"><input type="checkbox" data-m="slic" checked> SLIC superpixels</label><input type="range" data-w="slic" min="0" max="2" step="0.1" value="1" title="Weight"></div>
+            <div class="ensRow"><label class="inline"><input type="checkbox" data-m="felzenszwalb"> Felzenszwalb (detail-adaptive)</label><input type="range" data-w="felzenszwalb" min="0" max="2" step="0.1" value="1" title="Weight"></div>
+            <label>Groups <input type="number" id="clusterCount" min="2" max="64" step="1" value="16"></label>
+            <label class="col">Boundary needs this share of the vote <input type="range" id="groupAgree" min="0.05" max="1" step="0.05" value="0.5"></label>
+            <small>Each method splits the picture its own way; a boundary stays where the checked methods holding that share of the weight agree. Groups: colors for k-means, ×50 superpixels for SLIC, finer Felzenszwalb regions.</small>
+          </div>
+          <div class="ens" id="ensLines">
+            <div class="ensHead">Lines from <span>weight</span></div>
+            <div class="ensRow"><label class="inline"><input type="checkbox" data-m="borders" checked> Region borders</label><input type="range" data-w="borders" min="0" max="2" step="0.1" value="1" title="Weight"></div>
+            <div class="ensRow"><label class="inline"><input type="checkbox" data-m="agree"> Borders the image agrees with</label><input type="range" data-w="agree" min="0" max="2" step="0.1" value="1" title="Weight"></div>
+            <div class="ensRow"><label class="inline"><input type="checkbox" data-m="canny"> Canny edges</label><input type="range" data-w="canny" min="0" max="2" step="0.1" value="1" title="Weight"></div>
+            <div class="ensRow"><label class="inline"><input type="checkbox" data-m="xdog" checked> XDoG ink drawing</label><input type="range" data-w="xdog" min="0" max="2" step="0.1" value="1" title="Weight"></div>
+            <label class="col">Line needs this share of the vote <input type="range" id="lineAgree" min="0.05" max="1" step="0.05" value="0.6"></label>
+            <small>A line is kept where methods holding that share of the weight draw one within a couple of pixels.</small>
+          </div>
           <div class="row">Border width
             <input type="number" id="bwMin" min="0.5" step="0.5" placeholder="thin">
             <input type="number" id="bwMax" min="0.5" step="0.5" placeholder="bold">
@@ -51,27 +56,26 @@
           <small>Borders get bolder with stronger color contrast and bigger shapes.</small>
           <div class="model">
             <label class="inline"><input type="checkbox" id="detectOn" checked> Find faces and people</label>
-            <label class="inline"><input type="checkbox" id="simplifyOn" checked> Simplify unimportant areas first</label>
-            <label>Simplify with <select id="simplifyMethod">
-              <option value="guided">Guided filter (smooth)</option>
-              <option value="kuwahara">Kuwahara (painterly)</option>
-              <option value="meanshift">Mean shift (flat color)</option>
-              <option value="bilateral">Bilateral, iterated (classic)</option>
-            </select></label>
+            <div class="ens" id="ensSimplify">
+              <div class="ensHead">Simplify unimportant areas with <span>weight</span></div>
+              <div class="ensRow"><label class="inline"><input type="checkbox" data-m="guided" checked> Guided filter (smooth)</label><input type="range" data-w="guided" min="0" max="2" step="0.1" value="1" title="Weight"></div>
+              <div class="ensRow"><label class="inline"><input type="checkbox" data-m="kuwahara"> Kuwahara (painterly)</label><input type="range" data-w="kuwahara" min="0" max="2" step="0.1" value="1" title="Weight"></div>
+              <div class="ensRow"><label class="inline"><input type="checkbox" data-m="meanshift"> Mean shift (flat color)</label><input type="range" data-w="meanshift" min="0" max="2" step="0.1" value="1" title="Weight"></div>
+              <div class="ensRow"><label class="inline"><input type="checkbox" data-m="bilateral"> Bilateral, iterated (classic)</label><input type="range" data-w="bilateral" min="0" max="2" step="0.1" value="1" title="Weight"></div>
+              <div class="ensRow"><label class="inline"><input type="checkbox" data-m="model" id="useModel"> Unlimited-SVG (local GPU)</label><input type="range" data-w="model" min="0" max="2" step="0.1" value="1" title="Weight"></div>
+              <div id="modelOpts" class="col hidden">
+                <div id="modelStatus" class="modelStatus">Local model: checking…</div>
+                <button type="button" id="stopModel" class="hidden">Stop and use what's drawn</button>
+                <label>Server <input type="text" id="serverUrl" value="http://127.0.0.1:8790"></label>
+                <label>Temperature <input type="number" id="temp" min="0" max="1.5" step="0.1" value="0"></label>
+                <small>Runs on your own GPU (<a href="https://github.com/danielslloyd/coloring/tree/master/svglines/server" target="_blank" rel="noopener">setup</a>). Off by default. Its drawing is averaged in with the checked filters.</small>
+              </div>
+              <small>The checked filters are averaged by weight. None checked means no simplification.</small>
+            </div>
             <label class="col">Simplify strength <input type="range" id="simplifyStrength" min="0" max="1" step="0.05" value="0.7"></label>
             <label class="inline"><input type="checkbox" id="showImportance"> Show importance map</label>
             <small>Red boxes are faces, blue are people, yellow is the subject: drag it, or its corners, to change what keeps the most detail.</small>
             <button type="button" id="rerunModel" class="secondary hidden">Start over with these settings</button>
-          </div>
-          <div class="model">
-            <label class="inline"><input type="checkbox" id="useModel"> Use the local Unlimited-SVG model first</label>
-            <div id="modelOpts" class="col hidden">
-              <div id="modelStatus" class="modelStatus">Local model: checking…</div>
-              <button type="button" id="stopModel" class="hidden">Stop and use what's drawn</button>
-              <label>Server <input type="text" id="serverUrl" value="http://127.0.0.1:8790"></label>
-              <label>Temperature <input type="number" id="temp" min="0" max="1.5" step="0.1" value="0"></label>
-              <small>Runs on your own GPU (<a href="https://github.com/danielslloyd/coloring/tree/master/svglines/server" target="_blank" rel="noopener">setup</a>). Off by default.</small>
-            </div>
           </div>
         </div>
       </fieldset>
