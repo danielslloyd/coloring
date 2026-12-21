@@ -6,18 +6,36 @@ Turns a line drawing (PNG, JPEG, WebP, GIF, BMP or SVG) into clean SVG strokes. 
 
 1. **Target.** The image is converted to "darkness", thresholded with Otsu, and cleaned of specks and pinholes. A soft version, which keeps antialiased edges, is the target the fit is scored against.
 2. **First guess.** The ink is thinned to a 1px skeleton and traced into a graph of junctions and chains. Short spurs are pruned, each chain is fitted with cubic Béziers, and its width is estimated from the distance transform.
-3. **Loss-driven refinement** (`js/fitter.js`). The model is a set of nodes (shared end points) and strokes (a cubic between two nodes, plus a width). The loss is the sum over all pixels of `(coverage − target)²`, where coverage is a soft rendering of the strokes with round caps, like SVG. Node positions, control points and widths are optimized with Adam using analytic gradients. The edge softness is annealed from blurry to sharp, so the strokes can find the lines from a distance first.
-4. **Structural edits**, accepted only when they lower `loss + simplicity × curveCount`:
+3. **Loss-driven refinement** (`js/fitter.js`). The model is a set of nodes (shared end points) and strokes (a cubic between two nodes, plus a width). Coverage is a soft rendering of the strokes with round caps, like SVG. The objective is a sum of weighted terms (see **Objective** below). Node positions, control points and widths are optimized with Adam: analytic gradients for the ink terms, finite differences for length and bend. The edge softness is annealed from blurry to sharp, so the strokes can find the lines from a distance first.
+4. **Structural edits**, accepted only when they lower the whole objective:
    - **prune** curves that don't pay for themselves
    - **merge** two curves meeting at a point into one, keeping sharp corners as corners
    - **split** curves that still carry a lot of error
    - **add** curves for ink that nothing covers yet, joined to nearby geometry
-   - **close gaps**: dangling ends within about one line width of a point snap to it, so touching lines stay connected for coloring later
+   - **close gaps**: dangling ends within about one line width of a point snap to it, so touching lines stay connected for coloring later. With a loose-end cost, an end also moves onto a nearby point or makes a T-junction on a nearby curve when that saves more than the ink error it adds.
 5. **Line widths.** In "Free" mode each curve fits its own width. "One" and "Two" modes fit one or two shared widths. Leave the boxes blank to let the loss choose them, or type exact widths.
+
+## Objective
+
+The fit minimizes the sum of seven terms, each with its own weight:
+
+| Term | Amount | Weight |
+|---|---|---|
+| Missed ink | Σ (target − coverage)² where coverage is below the target | Missed ink |
+| Extra ink | Σ (coverage − target)² where coverage is above the target | Extra ink |
+| Per curve | number of cubics | Simplicity |
+| Per point | number of nodes (end points and joins) | Per point |
+| Loose ends | nodes with only one curve | Loose ends |
+| Length | total curve length in pixels | Length |
+| Bend | total turning along each curve, in radians | Bend |
+
+On color images the ink terms are also weighted per pixel by the borders' loss weight. **Objective** offers presets: *Faithful* (ink plus Simplicity only, as before), *Clean* (fewer points, smoother and shorter lines) and *Coloring page* (a strong loose-end cost, for closed cells). **Advanced** has a slider per weight. A checkbox there picks what the Simplify/Detail brushes scale: every complexity term, or only the per-curve cost.
+
+The table under the fit shows each term's amount, weight and cost. The Error panel can show both ink errors, missed or extra ink alone (times its weight), the loose ends, or what each curve is worth: the ink error its removal would add, minus what removing it saves (green earns its cost, red doesn't).
 
 ## Simplicity slider
 
-The fit stays loaded in the worker. Dragging **Simplicity**, or changing the line-width settings, re-fits from the closest result computed so far, at full sharpness. That usually takes well under a second, instead of starting over. Raising simplicity lets merges and prunes through, and lowering it lets splits and added curves back in. Each result is cached by its simplicity value, so going back and forth stays fast and consistent. **Fit from scratch** starts over from the source image.
+The fit stays loaded in the worker. Dragging **Simplicity**, or changing the line-width or objective settings, re-fits from the closest result computed so far, at full sharpness. That usually takes well under a second, instead of starting over. Raising simplicity lets merges and prunes through, and lowering it lets splits and added curves back in. Each result is cached by its simplicity value, so going back and forth stays fast and consistent. **Fit from scratch** starts over from the source image.
 
 ## SVG import
 

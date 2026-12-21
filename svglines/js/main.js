@@ -19,6 +19,8 @@ const els = {
   imageType: $('imageType'), colorOpts: $('colorOpts'),
   bwMin: $('bwMin'), bwMax: $('bwMax'),
   overlay: $('origOverlay'), boost: $('boost'), boostOut: $('boostOut'), tolerance: $('tolerance'), tolOut: $('tolOut'), floor: $('floor'), floorOut: $('floorOut'), lineW: $('lineW'), lineWOut: $('lineWOut'), importanceList: $('importanceList'),
+  objPreset: $('objPreset'), objSliders: $('objSliders'), brushAll: $('brushAll'), costTable: $('costTable'),
+  errView: $('errView'), errLegend: $('errLegend'), errOverlay: $('errOverlay'),
   detectOn: $('detectOn'), showImportance: $('showImportance'), restart: $('restart'),
 };
 
@@ -358,6 +360,7 @@ function setSource(drawable, w, h, name, svgText = null) {
   if (!layers.has('original')) layers.set('original', canvas);
   refreshLayers();
   els.err.width = cw; els.err.height = ch;
+  lastResult = null; els.errOverlay.innerHTML = ''; drawCostTable(null);
   els.err.getContext('2d').clearRect(0, 0, cw, ch);
   els.fit.innerHTML = '';
   els.run.disabled = false;
@@ -423,6 +426,8 @@ function options() {
     widthMode: mode,
     widths: need && ws.length >= need ? ws.slice(0, need).sort((a, b) => a - b) : null,
     lambda: lambdaValue(),
+    ...objState.w,
+    brushAll: objState.brushAll,
     effort: els.effort.value,
     invert: els.invert.checked,
     imageType: els.imageType.value,
@@ -651,6 +656,130 @@ function requestRefit() {
   worker.postMessage({ type: 'refit', id, opts: options() });
 }
 
+// ---------- objective: the fit's terms, their weights, presets, and what each costs ----------
+const OBJ_TERMS = [
+  // key, label, min, max, step
+  ['wMiss', 'Missed ink', 0, 4, 0.05],
+  ['wExtra', 'Extra ink', 0, 4, 0.05],
+  ['wPoint', 'Per point', 0, 20, 0.25],
+  ['wEnd', 'Loose ends', 0, 40, 0.5],
+  ['wLen', 'Length (per px)', 0, 1, 0.01],
+  ['wBend', 'Bend (per radian)', 0, 10, 0.1],
+];
+const OBJ_PRESETS = {
+  faithful: { wMiss: 1, wExtra: 1, wPoint: 0, wEnd: 0, wLen: 0, wBend: 0 },
+  clean: { wMiss: 1, wExtra: 1.5, wPoint: 1, wEnd: 2, wLen: 0.05, wBend: 1.5 },
+  coloring: { wMiss: 1, wExtra: 1.25, wPoint: 0.5, wEnd: 12, wLen: 0.03, wBend: 1 },
+};
+const OBJ_STORE = 'svglines.objective.v1';
+const objState = (() => {
+  const d = { preset: 'faithful', w: { ...OBJ_PRESETS.faithful }, brushAll: true };
+  try {
+    const saved = JSON.parse(localStorage.getItem(OBJ_STORE));
+    if (saved) { d.preset = saved.preset || d.preset; Object.assign(d.w, saved.w || {}); d.brushAll = saved.brushAll !== false; }
+  } catch { /* defaults */ }
+  return d;
+})();
+const objInputs = {};
+function saveObjective() {
+  try { localStorage.setItem(OBJ_STORE, JSON.stringify(objState)); } catch { /* private mode */ }
+}
+function showObjective() {
+  els.objPreset.value = objState.preset;
+  els.brushAll.checked = objState.brushAll;
+  for (const [k] of OBJ_TERMS) { objInputs[k].range.value = objState.w[k]; objInputs[k].out.textContent = Number(objState.w[k]).toFixed(2); }
+}
+for (const [k, label, min, max, step] of OBJ_TERMS) {
+  const row = document.createElement('label'); row.className = 'objRow';
+  const name = document.createElement('span'); name.textContent = label;
+  const range = document.createElement('input'); Object.assign(range, { type: 'range', min, max, step });
+  const out = document.createElement('output');
+  range.addEventListener('input', () => { out.textContent = Number(range.value).toFixed(2); });
+  range.addEventListener('change', () => {
+    objState.w[k] = Number(range.value);
+    objState.preset = 'custom';
+    showObjective(); saveObjective(); scheduleRefit();
+  });
+  row.append(name, range, out);
+  els.objSliders.append(row);
+  objInputs[k] = { range, out };
+}
+els.objPreset.addEventListener('change', () => {
+  objState.preset = els.objPreset.value;
+  if (OBJ_PRESETS[objState.preset]) Object.assign(objState.w, OBJ_PRESETS[objState.preset]);
+  showObjective(); saveObjective(); scheduleRefit();
+});
+els.brushAll.addEventListener('change', () => { objState.brushAll = els.brushAll.checked; saveObjective(); scheduleRefit(); });
+showObjective();
+
+const COST_ROWS = [
+  ['missed', 'Missed ink', 'wMiss', (v) => v.toFixed(0) + ' px²'],
+  ['extra', 'Extra ink', 'wExtra', (v) => v.toFixed(0) + ' px²'],
+  ['curves', 'Per curve', 'lambda', (v) => v + ' curves'],
+  ['points', 'Per point', 'wPoint', (v) => v + ' points'],
+  ['ends', 'Loose ends', 'wEnd', (v) => v + ' ends'],
+  ['length', 'Length', 'wLen', (v) => v.toFixed(0) + ' px'],
+  ['bend', 'Bend', 'wBend', (v) => v.toFixed(1) + ' rad'],
+];
+/** The objective, term by term: amount, weight, cost. */
+function drawCostTable(terms) {
+  if (!terms) { els.costTable.innerHTML = ''; return; }
+  const o = options();
+  let total = 0, html = '<tr><th>Term</th><th>Amount</th><th>Weight</th><th>Cost</th></tr>';
+  for (const [k, label, wk, fmt] of COST_ROWS) {
+    const t = terms[k], w = o[wk];
+    total += t.cost;
+    html += `<tr><td>${label}</td><td>${fmt(t.amount)}</td><td${w ? '' : ' class="zero"'}>${Number(w).toFixed(2)}</td><td${t.cost ? '' : ' class="zero"'}>${t.cost.toFixed(0)}</td></tr>`;
+  }
+  html += `<tr class="total"><td>Total</td><td></td><td></td><td>${total.toFixed(0)}</td></tr>`;
+  els.costTable.innerHTML = html;
+}
+
+let lastResult = null; // { W, H, model, strokeValue, maps: {both, missed, extra} } of the last fit
+const ERR_LEGENDS = {
+  both: '<i class="miss"></i>missed <i class="extra"></i>extra',
+  missed: '<i class="miss"></i>missed, times its weight',
+  extra: '<i class="extra"></i>extra, times its weight',
+  ends: '<i class="end"></i>loose end',
+  value: '<i class="gain"></i>earns its cost <i class="loss"></i>costs more than it earns',
+};
+/** Draw the picked error view: an error map, or the fit's loose ends or curve values on a faded one. */
+function drawErrorView() {
+  const view = els.errView.value;
+  els.errLegend.innerHTML = ERR_LEGENDS[view];
+  els.errOverlay.innerHTML = '';
+  if (!lastResult) return;
+  const { W, H, model, strokeValue, maps } = lastResult;
+  const g = els.err.getContext('2d');
+  g.putImageData(new ImageData(new Uint8ClampedArray(maps[view] || maps.both), W, H), 0, 0);
+  if (view !== 'ends' && view !== 'value') return;
+  g.fillStyle = 'rgba(255,255,255,0.7)'; g.fillRect(0, 0, W, H);
+  els.errOverlay.setAttribute('viewBox', `0 0 ${W} ${H}`);
+  const f = (v) => v.toFixed(1);
+  let svg = '';
+  if (view === 'ends') {
+    const deg = new Int32Array(model.nodes.length);
+    for (const s of model.strokes) { deg[s.a]++; deg[s.b]++; }
+    const r = Math.max(3, Math.max(W, H) / 150);
+    for (const s of model.strokes) {
+      const A = model.nodes[s.a], B = model.nodes[s.b];
+      svg += `<path d="M${f(A[0])},${f(A[1])}C${f(s.c[0])},${f(s.c[1])} ${f(s.c[2])},${f(s.c[3])} ${f(B[0])},${f(B[1])}" stroke="#555" stroke-width="${f(Math.max(1, s.w * 0.6))}" fill="none"/>`;
+    }
+    model.nodes.forEach((n, i) => { if (deg[i] === 1) svg += `<circle cx="${f(n[0])}" cy="${f(n[1])}" r="${f(r)}" fill="none" stroke="#e0302f" stroke-width="${f(r / 2.5)}"/>`; });
+  } else {
+    // Color each curve by its worth relative to the per-curve cost: green earns, red costs.
+    const scale = Math.max(1, options().lambda) * 3;
+    model.strokes.forEach((s, k) => {
+      const v = strokeValue[k] ?? 0, a = Math.min(1, Math.abs(v) / scale);
+      const col = v >= 0 ? `rgba(42,157,74,${0.25 + 0.75 * a})` : `rgba(224,48,47,${0.45 + 0.55 * a})`;
+      const A = model.nodes[s.a], B = model.nodes[s.b];
+      svg += `<path d="M${f(A[0])},${f(A[1])}C${f(s.c[0])},${f(s.c[1])} ${f(s.c[2])},${f(s.c[3])} ${f(B[0])},${f(B[1])}" stroke="${col}" stroke-width="${f(Math.max(1.5, s.w))}" stroke-linecap="round" fill="none"><title>${v.toFixed(1)}</title></path>`;
+    });
+  }
+  els.errOverlay.innerHTML = svg;
+}
+els.errView.addEventListener('change', drawErrorView);
+
 // ---------- brush editor ----------
 let pendingEdit = null;
 const editor = new Editor(document.getElementById('editorRoot'), {
@@ -731,7 +860,10 @@ function onWorkerMessage(e) {
     showSVG(m.svg);
     lastSVG = m.svg;
     els.download.disabled = false;
-    els.err.getContext('2d').putImageData(new ImageData(new Uint8ClampedArray(m.errorMap), canvas.width, canvas.height), 0, 0);
+    lastResult = { W: canvas.width, H: canvas.height, model: m.model, strokeValue: new Float32Array(m.strokeValue),
+      maps: { both: m.errorMap, missed: m.missMap, extra: m.extraMap } };
+    drawErrorView();
+    drawCostTable(m.terms);
     const regions = m.regions ? `\n${m.regions} color regions` + (m.borders ? `, ${m.borders} borders` : '') : '';
     const widths = m.model.classW.length ? `\nWidths: ${m.model.classW.map((w) => w.toFixed(1)).join(', ')}` : '';
     editor.load(m.model, canvas.width, canvas.height, canvas, current.kind === 'fit' || current.kind === 'import');
