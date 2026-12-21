@@ -32,9 +32,7 @@ export class Fitter {
    */
   constructor(target, W, H, opts = {}) {
     this.W = W; this.H = H;
-    this.T = target.T;
-    this.ink = target.ink;
-    this.Wt = target.Wt || null; // per-pixel loss weight, 1 when absent
+    this.setTarget(target);
     this.opts = Object.assign({
       lambda: 6,            // complexity cost per stroke, in pixel-error units
       widthMode: 'free',    // 'free' | 'one' | 'two'
@@ -42,6 +40,21 @@ export class Fitter {
       minWidth: 0.8,
       initTol: 1.0,
     }, opts);
+    this.buf = makeBuf(W * H);
+    this.scratch = makeBuf(W * H);
+    this.nodes = [];   // {x, y, m:Float64Array(2), v:Float64Array(2), n}
+    this.strokes = []; // {a, b, c:[c1x,c1y,c2x,c2y], w, cls, m, v, n}
+    this.classW = [];  // class widths for fixed-width modes
+    this.step = 0;
+    this.lastLoss = NaN;
+  }
+
+  /** What to trace: coverage T, its ink mask, and an optional per-pixel loss weight. */
+  setTarget(target) {
+    const { W, H } = this;
+    this.T = target.T;
+    this.ink = target.ink;
+    this.Wt = target.Wt || null; // per-pixel loss weight, 1 when absent
     let s = 0;
     for (let i = 0; i < this.T.length; i++) s += (this.Wt ? this.Wt[i] : 1) * this.T[i] * this.T[i];
     this.sumT2 = s;
@@ -50,13 +63,6 @@ export class Fitter {
     for (let i = 0; i < bg.length; i++) bg[i] = this.ink[i] ? 0 : 1;
     this.dtIn = distanceTo(bg, W, H);
     this.dtOut = distanceTo(this.ink, W, H);
-    this.buf = makeBuf(W * H);
-    this.scratch = makeBuf(W * H);
-    this.nodes = [];   // {x, y, m:Float64Array(2), v:Float64Array(2), n}
-    this.strokes = []; // {a, b, c:[c1x,c1y,c2x,c2y], w, cls, m, v, n}
-    this.classW = [];  // class widths for fixed-width modes
-    this.step = 0;
-    this.lastLoss = NaN;
   }
 
   // ---------- model helpers ----------

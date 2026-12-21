@@ -45,7 +45,9 @@
               <select id="addMethod"></select>
               <button type="button" id="addBtn" class="secondary">Add</button>
             </div>
-            <small>Hover a method to see its trace on the left. Click its name for settings; ⧉ adds a copy you can set differently. The Votes layer is everything added up by weight.</small>
+            <label class="col"><span class="paramHead">Your "Line here" lines weigh <output id="lineWOut"></output></span>
+              <input type="range" id="lineW" min="0.25" max="6" step="0.25" value="3"></label>
+            <small>Paint in the Edit panel: <b>Line here</b> draws a border into the traces with this weight; <b>No line</b> drops the traces under it and makes ink there cost more. Hover a method to see its trace on the left. Click its name for settings; ⧉ adds a copy you can set differently. The Votes layer is everything added up by weight.</small>
             <label class="col"><span class="paramHead">Ignore traces fainter than <output id="floorOut"></output></span>
               <input type="range" id="floor" min="0" max="1.5" step="0.05" value="0.3"></label>
             <label class="col"><span class="paramHead">Line position tolerance <output id="tolOut"></output></span>

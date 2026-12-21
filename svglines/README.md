@@ -41,6 +41,7 @@ A heatmap from weighted parts (a 0.1 floor plus each part × its weight, capped 
 - **Sharpness (in focus):** local high-frequency energy, which marks in-focus, detailed areas.
 - **Faces** and **People** (red and blue boxes), found in the page with MediaPipe (WebAssembly, loaded from the CDN on first use; nothing leaves the browser). Small faces are also looked for in zoomed tiles.
 - **Subject box** (yellow): the biggest person, else the biggest face grown to head and shoulders, else the area holding most sharp detail. Drag it, or its corners.
+- **Your brush:** the editor's **Simplify** (−1) and **Detail** (+1) marks.
 
 Hover a part to see it over the image. Importance makes lines matter more in the loss, makes them bolder, and sets how strongly the simplify filters smooth (more where it's low).
 
@@ -54,6 +55,8 @@ A list of method copies. **Add** a method, click its name for its settings, ⧉ 
 ### 3. From traces to the fit (`js/target.js`, `js/fitter.js`)
 
 All traces are added by weight on one canvas and blurred by **Line position tolerance**, so when methods put the same line a pixel or two apart, the line between them satisfies both. The ridge of that sum (above **Ignore traces fainter than**) is thinned to a centerline, and the target is that centerline drawn at a width from contrast × importance (between the thin and bold border widths). Thickness never comes from the traces, so there's no reason to stack strokes to fill a band.
+
+**Line here** lines from the editor are added to the traces with the weight set by **Your "Line here" lines weigh**. Under **No line**, the traces are dropped, the target has no ink and ink costs 3 per pixel.
 
 The fitter's loss weights each pixel: along a line, missing it costs the summed weight of the methods that drew it × **Loss weight per unit** × importance; extra ink where nothing was drawn costs 1. A line only a few, low-weight methods drew is cheap to leave out, so the fitter drops it when a stroke costs more (the Simplicity slider) than the line is worth.
 
@@ -71,10 +74,12 @@ The **Edit** panel below the results works on the current fit, with the original
 | Move | M | Drag a point (its curves follow), or grab a curve anywhere to bend it. |
 | Erase | E | Cuts away the parts of curves under the brush. Re-fits won't bring them back. |
 | Make cell | C | Paint an area that should be one cell: curves mostly inside it are removed, and open ends in or next to it are joined to each other or to the nearest line. |
-| Simplify | S | Paint where you want fewer, smoother curves. That area re-fits with 8× the simplicity cost. |
-| Detail | A | Paint where you want more detail kept. That area re-fits with about 1/8 the cost. |
+| Line here | L | Color images: draw where a border belongs. It joins the border traces and the drawing re-fits. |
+| No line | N | Color images: paint where no border belongs. Curves there are cut away, traces there are dropped and ink there costs more. |
+| Simplify | S | Paint where you want fewer, smoother curves. That area re-fits with 8× the simplicity cost. On color images it also lowers importance there. |
+| Detail | A | Paint where you want more detail kept. That area re-fits with about 1/8 the cost. On color images it also raises importance there. |
 
-Drawn and moved curves are **locked** (shown in purple): re-fits never move, merge or remove them. Undo and redo use Ctrl+Z and Ctrl+Shift+Z. "Clear marks" removes painted simplify, detail and erase areas.
+Drawn and moved curves are **locked** (shown in purple): re-fits never move, merge or remove them. Undo and redo use Ctrl+Z and Ctrl+Shift+Z. "Clear marks" removes all painted marks. On color images the border and importance marks stay with the image when settings change and the fit starts over.
 
 ## Files
 

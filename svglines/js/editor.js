@@ -5,16 +5,26 @@
 //   Move      drag a point (its curves follow) or grab a curve anywhere and bend it
 //   Erase     brush away curves; the fitter won't re-add lines there
 //   Make cell paint an area that should be one cell: lines inside it go, open ends around it are closed
+//   Line here draw where a border belongs (color images): it joins the border traces
+//   No line   paint where no border belongs (color images): traces there are dropped
 //   Simplify  paint areas that should get fewer, smoother curves, then they re-fit
 //   Detail    paint areas that should keep more detail, then they re-fit
+//             (on color images both also lower or raise importance there)
 // Hand-made or hand-moved curves are "locked": later re-fits never move or remove them.
 
 import * as Bz from './bezier.js';
 
 const TOOLS = [
   ['draw', 'Draw', 'D'], ['move', 'Move', 'M'], ['erase', 'Erase', 'E'],
-  ['cell', 'Make cell', 'C'], ['simplify', 'Simplify', 'S'], ['detail', 'Detail', 'A'],
+  ['cell', 'Make cell', 'C'], ['line', 'Line here', 'L'], ['noline', 'No line', 'N'],
+  ['simplify', 'Simplify', 'S'], ['detail', 'Detail', 'A'],
 ];
+const GROUPS = [
+  ['Lines', ['draw', 'move', 'erase', 'cell'], ''],
+  ['Borders', ['line', 'noline'], 'ed-borders'],
+  ['Importance', ['simplify', 'detail'], 'ed-imp'],
+];
+const BRUSHED = ['erase', 'cell', 'noline', 'simplify', 'detail'];
 const SIMPLIFY_MULT = 8, DETAIL_MULT = 0.12;
 const NS = 'http://www.w3.org/2000/svg';
 
@@ -27,7 +37,8 @@ const clone = (m) => ({
 export class Editor {
   /**
    * @param {HTMLElement} root container to build the editor in
-   * @param {{onChange:(model)=>void, onRefit:(model, lambdaMap, suppressMap)=>void}} hooks
+   * @param {{onChange:(model)=>void, onRefit:(model, lambdaMap, suppressMap, retarget:boolean)=>void}} hooks
+   * onRefit's retarget: the border or importance brushes changed, so the fit target must be rebuilt.
    */
   constructor(root, hooks) {
     this.root = root;
@@ -35,6 +46,8 @@ export class Editor {
     this.model = null;
     this.tool = 'draw';
     this.history = []; this.future = [];
+    this.colorMode = false;
+    this.brushVer = 0;
     this.build();
   }
 
@@ -44,12 +57,15 @@ export class Editor {
     const r = this.root;
     r.innerHTML = `
       <div class="ed-bar">
-        <div class="ed-tools">${TOOLS.map(([id, label, key]) => `<button type="button" data-tool="${id}" title="${label} (${key})">${label}</button>`).join('')}</div>
+        <div class="ed-tools">${GROUPS.map(([g, ids, cls]) => `<span class="ed-group ${cls}"><span class="ed-gname">${g}</span>${ids.map((id) => {
+          const [, label, key] = TOOLS.find((t) => t[0] === id);
+          return `<button type="button" data-tool="${id}" title="${label} (${key})">${label}</button>`;
+        }).join('')}</span>`).join('')}</div>
         <label>Brush <input type="range" class="ed-brush" min="2" max="80" value="16"></label>
         <label>Line width <input type="number" class="ed-lw" min="0.5" step="0.5" value="3"></label>
         <button type="button" class="ed-undo" title="Undo (Ctrl+Z)">Undo</button>
         <button type="button" class="ed-redo" title="Redo (Ctrl+Shift+Z)">Redo</button>
-        <button type="button" class="ed-clear" title="Clear painted simplify, detail and erase marks">Clear marks</button>
+        <button type="button" class="ed-clear" title="Clear painted marks: line here, no line, simplify, detail and erase">Clear marks</button>
         <label class="inline"><input type="checkbox" class="ed-bg" checked> Original</label>
         <label class="inline"><input type="checkbox" class="ed-marks" checked> Marks</label>
         <label class="inline"><input type="checkbox" class="ed-pts"> Points</label>
@@ -84,10 +100,23 @@ export class Editor {
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') { e.preventDefault(); e.shiftKey ? this.redo() : this.undo(); return; }
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'y') { e.preventDefault(); this.redo(); return; }
       const t = TOOLS.find(([, , k]) => k.toLowerCase() === e.key.toLowerCase());
-      if (t && !e.ctrlKey && !e.metaKey && !e.altKey) this.setTool(t[0]);
+      if (t && !e.ctrlKey && !e.metaKey && !e.altKey && (this.colorMode || !['line', 'noline'].includes(t[0]))) this.setTool(t[0]);
     });
+    this.setColorMode(false);
     this.setTool('draw');
   }
+
+  /** Color images get the border brushes, and Simplify/Detail paint importance. */
+  setColorMode(on) {
+    this.colorMode = on;
+    this.root.querySelector('.ed-borders').classList.toggle('hidden', !on);
+    this.root.querySelector('.ed-imp .ed-gname').textContent = on ? 'Importance' : 'Detail';
+    if (!on && ['line', 'noline'].includes(this.tool)) this.setTool('draw');
+    else if (this.el.hint) this.setTool(this.tool);
+  }
+
+  /** A new image: forget the border and importance brushes. */
+  resetBrushes() { this.lineMap = null; this.impMap = null; }
 
   setTool(id) {
     this.tool = id;
@@ -97,8 +126,14 @@ export class Editor {
       move: 'Drag a point to move it, or grab a curve anywhere to bend it.',
       erase: 'Brush over curves to delete them. Re-fits won\'t bring them back.',
       cell: 'Paint an area that should be one cell: lines inside it are removed and open ends around it are joined.',
-      simplify: 'Paint where you want fewer, smoother curves. That area re-fits when you let go.',
-      detail: 'Paint where you want more detail kept. That area re-fits when you let go.',
+      line: 'Draw where a border belongs. It joins the border traces, weighted by "Your Line here lines" under Borders, and the drawing re-fits.',
+      noline: 'Paint where no border belongs. Curves there are cut away, traces there are dropped and ink there costs more, then the drawing re-fits.',
+      simplify: this.colorMode
+        ? 'Paint where detail matters less. Importance drops there (the "Your brush" part) and the area gets fewer, smoother curves.'
+        : 'Paint where you want fewer, smoother curves. That area re-fits when you let go.',
+      detail: this.colorMode
+        ? 'Paint where detail matters. Importance rises there (the "Your brush" part) and the area keeps more curves.'
+        : 'Paint where you want more detail kept. That area re-fits when you let go.',
     };
     this.el.hint.textContent = hints[id];
     this.renderNodes();
@@ -118,6 +153,12 @@ export class Editor {
       this.cellMask = new Uint8Array(W * H);
       this.history = []; this.future = [];
     }
+    if (sizeChanged || !this.lineMap) {
+      this.lineMap = new Int8Array(W * H); // +1 line here, -1 no line
+      this.impMap = new Int8Array(W * H);  // +1 detail, -1 simplify
+    }
+    // Simplify/detail marks outlive fresh fits on color images (they are importance there).
+    for (let i = 0; i < W * H; i++) if (this.impMap[i]) this.lambdaMap[i] = this.impMap[i] > 0 ? DETAIL_MULT : SIMPLIFY_MULT;
     for (const c of [this.el.bg, this.el.mask]) { c.width = W; c.height = H; }
     if (bgCanvas) this.el.bg.getContext('2d').drawImage(bgCanvas, 0, 0, W, H);
     this.el.svg.setAttribute('viewBox', `0 0 ${W} ${H}`);
@@ -224,7 +265,10 @@ export class Editor {
   // ---------- history ----------
 
   snapshot() {
-    return { model: clone(this.model), lambdaMap: this.lambdaMap.slice(), suppress: this.suppress.slice() };
+    return {
+      model: clone(this.model), lambdaMap: this.lambdaMap.slice(), suppress: this.suppress.slice(),
+      lineMap: this.lineMap.slice(), impMap: this.impMap.slice(), brushVer: this.brushVer,
+    };
   }
 
   push() {
@@ -234,8 +278,10 @@ export class Editor {
   }
 
   restore(st) {
+    const brushes = st.brushVer !== this.brushVer;
     this.model = st.model; this.lambdaMap = st.lambdaMap; this.suppress = st.suppress;
-    this.render(); this.renderMask(); this.changed(false);
+    this.lineMap = st.lineMap; this.impMap = st.impMap; this.brushVer = st.brushVer;
+    this.render(); this.renderMask(); this.changed(brushes && this.colorMode ? 'retarget' : false);
   }
 
   undo() { if (this.history.length) { this.future.push(this.snapshot()); this.restore(this.history.pop()); } }
@@ -243,13 +289,18 @@ export class Editor {
 
   clearMarks() {
     this.push();
-    this.lambdaMap.fill(1); this.suppress.fill(0);
-    this.renderMask(); this.changed(false);
+    const brushes = this.lineMap.some((v) => v) || this.impMap.some((v) => v);
+    this.lambdaMap.fill(1); this.suppress.fill(0); this.lineMap.fill(0); this.impMap.fill(0);
+    if (brushes) this.brushVer++;
+    this.renderMask(); this.changed(brushes && this.colorMode ? 'retarget' : false);
   }
 
-  /** Tell the page the drawing changed; with refit, re-fit it with the painted maps. */
+  /**
+   * Tell the page the drawing changed; with refit, re-fit it with the painted maps; with
+   * 'retarget', the border or importance brushes changed too.
+   */
   changed(refit) {
-    if (refit) this.hooks.onRefit(clone(this.model), this.lambdaMap.slice(), this.suppress.slice());
+    if (refit) this.hooks.onRefit(clone(this.model), this.lambdaMap.slice(), this.suppress.slice(), refit === 'retarget');
     else this.hooks.onChange(clone(this.model), this.lambdaMap.slice(), this.suppress.slice());
   }
 
@@ -288,7 +339,7 @@ export class Editor {
       else this.history.pop();
       return;
     }
-    if (this.tool === 'draw') { this.push(); this.renderLive(); return; }
+    if (this.tool === 'draw' || this.tool === 'line') { this.push(); this.renderLive(); return; }
     this.push();
     this.paint(x, y);
   }
@@ -296,11 +347,11 @@ export class Editor {
   move(e) {
     if (!this.model) return;
     const [x, y] = this.pt(e);
-    const r = ['erase', 'cell', 'simplify', 'detail'].includes(this.tool) ? this.brushR() : 0;
+    const r = BRUSHED.includes(this.tool) ? this.brushR() : 0;
     this.el.cursor.setAttribute('cx', x); this.el.cursor.setAttribute('cy', y); this.el.cursor.setAttribute('r', r);
     this.el.cursor.setAttribute('class', 'ed-cursor ' + this.tool);
     if (!this.drag) return;
-    if (this.tool === 'draw') {
+    if (this.tool === 'draw' || this.tool === 'line') {
       const last = this.drag.pts[this.drag.pts.length - 1];
       if (Math.hypot(x - last[0], y - last[1]) >= 0.75 * this.unit()) { this.drag.pts.push([x, y]); this.renderLive(); }
     } else if (this.tool === 'move') {
@@ -325,6 +376,9 @@ export class Editor {
     if (this.tool === 'draw') {
       this.el.live.setAttribute('d', '');
       if (this.commitDraw(d.pts)) { this.render(); this.changed(false); } else this.history.pop();
+    } else if (this.tool === 'line') {
+      this.el.live.setAttribute('d', '');
+      if (this.commitLine(d.pts)) { this.brushVer++; this.renderMask(); this.changed('retarget'); } else this.history.pop();
     } else if (this.tool === 'move') {
       if (d.node !== undefined || d.stroke) { this.render(); this.changed(false); }
     } else if (this.tool === 'erase') {
@@ -333,10 +387,32 @@ export class Editor {
       this.commitCell();
       this.cellMask.fill(0);
       this.renderMask(); this.render(); this.changed(false);
+    } else if (this.tool === 'noline') {
+      this.compact(); this.render();
+      this.brushVer++; this.renderMask(); this.changed('retarget');
     } else {
+      if (this.colorMode) this.brushVer++;
       this.renderMask();
-      this.changed(true);
+      this.changed(this.colorMode ? 'retarget' : true);
     }
+  }
+
+  /** Rasterize a "line here" stroke, one pixel wide, into the line map. */
+  commitLine(raw) {
+    if (raw.length < 2) return false;
+    const pts = Bz.smoothChain(raw, 2);
+    const { W, H } = this;
+    let any = false;
+    for (let k = 1; k < pts.length; k++) {
+      const [ax, ay] = pts[k - 1], [bx, by] = pts[k];
+      const n = Math.max(1, Math.ceil(Math.hypot(bx - ax, by - ay) * 2));
+      for (let j = 0; j <= n; j++) {
+        const x = Math.floor(ax + (bx - ax) * j / n), y = Math.floor(ay + (by - ay) * j / n);
+        if (x < 0 || y < 0 || x >= W || y >= H) continue;
+        this.lineMap[y * W + x] = 1; any = true;
+      }
+    }
+    return any;
   }
 
   // ---------- tools ----------
@@ -393,15 +469,16 @@ export class Editor {
     for (let yy = y0; yy <= y1; yy++) for (let xx = x0; xx <= x1; xx++) {
       if (Math.hypot(xx + 0.5 - x, yy + 0.5 - y) > r) continue;
       const i = yy * W + xx;
-      if (this.tool === 'simplify') this.lambdaMap[i] = SIMPLIFY_MULT;
-      else if (this.tool === 'detail') this.lambdaMap[i] = DETAIL_MULT;
+      if (this.tool === 'simplify') { this.lambdaMap[i] = SIMPLIFY_MULT; this.impMap[i] = -1; }
+      else if (this.tool === 'detail') { this.lambdaMap[i] = DETAIL_MULT; this.impMap[i] = 1; }
+      else if (this.tool === 'noline') { this.lineMap[i] = -1; this.suppress[i] = 1; }
       else if (this.tool === 'erase') this.suppress[i] = 1;
       else if (this.tool === 'cell') this.cellMask[i] = 1;
     }
-    const colors = { simplify: 'rgba(47,125,224,0.28)', detail: 'rgba(232,140,30,0.3)', erase: 'rgba(120,120,120,0.22)', cell: 'rgba(40,170,90,0.3)' };
+    const colors = { simplify: 'rgba(47,125,224,0.28)', detail: 'rgba(232,140,30,0.3)', erase: 'rgba(120,120,120,0.22)', cell: 'rgba(40,170,90,0.3)', noline: 'rgba(220,40,40,0.25)' };
     ctx.fillStyle = colors[this.tool];
     ctx.beginPath(); ctx.arc(x, y, r, 0, Math.PI * 2); ctx.fill();
-    if (this.tool === 'erase') this.eraseAt(x, y, r);
+    if (this.tool === 'erase' || this.tool === 'noline') this.eraseAt(x, y, r);
   }
 
   /** Cut away the parts of curves inside the brush; the rest of each curve stays. */
@@ -540,7 +617,8 @@ export class Editor {
   renderLive() {
     const p = this.drag.pts;
     this.el.live.setAttribute('d', 'M' + p.map((q) => q[0].toFixed(1) + ',' + q[1].toFixed(1)).join('L'));
-    this.el.live.setAttribute('stroke-width', Math.max(0.5, Number(this.el.lw.value) || 3));
+    this.el.live.setAttribute('stroke-width', this.tool === 'line' ? 2 * this.unit() : Math.max(0.5, Number(this.el.lw.value) || 3));
+    this.el.live.setAttribute('class', 'ed-live ' + this.tool);
   }
 
   renderMask() {
@@ -552,9 +630,14 @@ export class Editor {
       if (m > 1) { r = 47; g = 125; b = 224; a = 70; } else if (m < 1) { r = 232; g = 140; b = 30; a = 76; }
       if (this.suppress[i]) { r = 120; g = 120; b = 120; a = 50; }
       if (this.cellMask[i]) { r = 40; g = 170; b = 90; a = 76; }
+      if (this.lineMap[i] < 0) { r = 220; g = 40; b = 40; a = 64; }
       const j = i * 4;
       img.data[j] = r; img.data[j + 1] = g; img.data[j + 2] = b; img.data[j + 3] = a;
     }
-    this.el.mask.getContext('2d').putImageData(img, 0, 0);
+    const ctx = this.el.mask.getContext('2d');
+    ctx.putImageData(img, 0, 0);
+    // "Line here" lines are one pixel wide in the map; draw them bolder so they show.
+    ctx.fillStyle = 'rgba(150,40,200,0.85)';
+    for (let i = 0; i < W * H; i++) if (this.lineMap[i] > 0) ctx.fillRect(i % W - 0.75, ((i / W) | 0) - 0.75, 2.5, 2.5);
   }
 }

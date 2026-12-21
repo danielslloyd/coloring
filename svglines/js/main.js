@@ -19,7 +19,7 @@ const els = {
   imageType: $('imageType'), colorOpts: $('colorOpts'),
   bwMin: $('bwMin'), bwMax: $('bwMax'), modelStatus: $('modelStatus'), serverUrl: $('serverUrl'), temp: $('temp'),
   downloadColor: $('downloadColor'), stopModel: $('stopModel'),
-  overlay: $('origOverlay'), boost: $('boost'), boostOut: $('boostOut'), tolerance: $('tolerance'), tolOut: $('tolOut'), floor: $('floor'), floorOut: $('floorOut'), importanceList: $('importanceList'),
+  overlay: $('origOverlay'), boost: $('boost'), boostOut: $('boostOut'), tolerance: $('tolerance'), tolOut: $('tolOut'), floor: $('floor'), floorOut: $('floorOut'), lineW: $('lineW'), lineWOut: $('lineWOut'), importanceList: $('importanceList'),
   detectOn: $('detectOn'), showImportance: $('showImportance'), rerunModel: $('rerunModel'),
 };
 
@@ -205,14 +205,14 @@ async function analyze(img, full, name, seq) {
   const an = { W, H, rgba, maps, faces: found.faces, people: found.people, detectError: found.error, name };
   an.subject = userSubject?.box || autoSubject(maps, W, H, found);
   an.parts = importanceParts(maps, W, H, an);
+  an.parts.brush = brushPart(W, H);
   an.importance = combineImportance(an.parts, importanceWeights(), W, H);
   els.rerunModel.classList.remove('hidden');
   const input = full;
   if (seq !== loadSeq) return null;
   analysis = an;
   // The importance stage's own pictures, as layers.
-  for (const [k] of IMPORTANCE_PARTS) layers.set('imp:' + k, mapCanvas(an.parts[k], W, H, 1));
-  layers.set('importance', mapCanvas(an.importance, W, H, 1));
+  importanceLayers();
   refreshLayers();
   return input;
 }
@@ -436,6 +436,7 @@ els.overlay.addEventListener('pointerup', () => {
   drag = null;
   userSubject = { name: analysis.name, box: { ...analysis.subject } };
   analysis.parts = importanceParts(analysis.maps, analysis.W, analysis.H, analysis);
+  analysis.parts.brush = brushPart(analysis.W, analysis.H);
   recombineImportance();
   setStatus('Subject box moved: re-fitting with the new importance…');
 });
@@ -509,6 +510,7 @@ function setSource(drawable, w, h, name, svgText = null) {
   ctx.fillStyle = '#fff';
   ctx.fillRect(0, 0, cw, ch);
   ctx.drawImage(drawable, 0, 0, cw, ch);
+  if (source?.name !== name) editor.resetBrushes(); // a new image: its brush marks don't carry over
   source = { canvas, name, outW: w, outH: h, drawable, w, h, svgText };
   layers.delete('clusters'); layers.delete('borders');
   if (!layers.has('original')) layers.set('original', canvas);
@@ -608,6 +610,7 @@ async function run() {
   if (!source) return;
   const mySeq = ++runSeq;
   const { canvas } = source;
+  editor.setColorMode(colorRaster());
   let built = null;
   if (els.imageType.value === 'color' && !source.svgText) {
     try {
@@ -684,16 +687,35 @@ const impState = (() => {
 function importanceWeights() {
   return Object.fromEntries(Object.entries(impState).map(([k, v]) => [k, v.on ? v.w : 0]));
 }
-function recombineImportance() {
+/** The Simplify (-1) / Detail (+1) brush marks from the editor, at the analysis size. */
+function brushPart(W, H) {
+  const m = editor.impMap;
+  if (!m || !editor.W) return new Float32Array(W * H);
+  return resample(Float32Array.from(m), editor.W, editor.H, W, H);
+}
+function importanceLayers() {
+  const { W, H, parts } = analysis;
+  for (const [k] of IMPORTANCE_PARTS) {
+    if (!parts[k]) continue;
+    // The brush part runs -1..1: show it with 0 as mid gray.
+    const p = k === 'brush' ? parts[k].map((v) => (v + 1) / 2) : parts[k];
+    layers.set('imp:' + k, mapCanvas(p, W, H, 1));
+  }
+  layers.set('importance', mapCanvas(analysis.importance, W, H, 1));
+}
+/** Recombine the importance heatmap; true when there's an analysis to recombine. */
+function updateImportance() {
   try { localStorage.setItem(IMP_STORE, JSON.stringify(impState)); } catch { /* private mode */ }
-  if (!analysis) return;
+  if (!analysis) return false;
   analysis.importance = combineImportance(analysis.parts, importanceWeights(), analysis.W, analysis.H);
-  for (const [k] of IMPORTANCE_PARTS) layers.set('imp:' + k, mapCanvas(analysis.parts[k], analysis.W, analysis.H, 1));
-  layers.set('importance', mapCanvas(analysis.importance, analysis.W, analysis.H, 1));
+  importanceLayers();
   engine.srcCanvas = null; // simplify filters and the loss weights depend on importance
   refreshLayers();
   drawOverlay();
-  scheduleRerun();
+  return true;
+}
+function recombineImportance() {
+  if (updateImportance()) scheduleRerun();
 }
 for (const [k, label] of IMPORTANCE_PARTS) {
   const st = impState[k];
@@ -750,8 +772,24 @@ async function bordersTarget(canvas) {
     if (use) lines.push(`${describe(inst)} ×${inst.weight}: ` + (t.missing ? 'no model drawing' : (t.regions ? `${t.regions} regions, ` : '') + `${(t.ms / 1000).toFixed(1)} s`));
   }
   const votes = engine.votes(instances);
+  // The border brushes: "Line here" adds a trace of its own weight; "No line" drops all traces.
+  const lm = editor.lineMap && editor.W === W && editor.H === H ? editor.lineMap : null;
+  let painted = 0;
+  if (lm) {
+    const lw = Number(els.lineW.value);
+    for (let i = 0; i < votes.length; i++) {
+      if (lm[i] > 0) { votes[i] += lw; painted++; } else if (lm[i] < 0) { votes[i] = 0; painted++; }
+    }
+  }
   const o = options().color;
   const tgt = voteTarget(votes, engine.rgba, W, H, { importance: engine.importance, minWidth: o.minWidth, maxWidth: o.maxWidth, boost: o.boost, tolerance: o.tolerance, floor: o.floor });
+  if (lm) {
+    // Under "No line", no target ink, and ink there costs more than usual.
+    for (let i = 0; i < votes.length; i++) {
+      if (lm[i] < 0) { tgt.T[i] = 0; tgt.ink[i] = 0; tgt.Wt[i] = Math.max(tgt.Wt[i], 3); }
+    }
+  }
+  if (painted) lines.push('Your border brushes');
   layers.set('votes', mapCanvas(tgt.conf, W, H));
   layers.set('weight', mapCanvas(tgt.Wt, W, H));
   layers.set('target', mapCanvas(tgt.T, W, H, 1));
@@ -801,22 +839,42 @@ const editor = new Editor(document.getElementById('editorRoot'), {
     showSVG(lastSVG);
     worker?.postMessage({ type: 'setModel', id: -1, opts: options(), model, lambdaMap, suppressMap, refit: false });
   },
-  // Simplify / detail brushes: re-fit the edited drawing with the painted maps.
-  onRefit(model, lambdaMap, suppressMap) {
-    pendingEdit = { model, lambdaMap, suppressMap };
+  // Painting brushes: re-fit the edited drawing with the painted maps. With retarget (border
+  // or importance brushes on a color image), rebuild the target first.
+  onRefit(model, lambdaMap, suppressMap, retarget) {
+    pendingEdit = { model, lambdaMap, suppressMap, retarget: retarget || pendingEdit?.retarget };
     if (!busy) sendEdit();
   },
 });
+const colorRaster = () => els.imageType.value === 'color' && source && !source.svgText;
 
-function sendEdit() {
+async function sendEdit() {
   if (!pendingEdit || !hasFit) return;
-  const { model, lambdaMap, suppressMap } = pendingEdit;
+  const { model, lambdaMap, suppressMap, retarget } = pendingEdit;
   pendingEdit = null;
   const id = ++jobId;
   current = { id, t0: performance.now(), note: '', kind: 'edit' };
   busy = true;
+  const msg = { type: 'setModel', id, opts: options(), model, lambdaMap, suppressMap, refit: true };
+  const transfer = [];
+  if (retarget && colorRaster()) {
+    setStatus('Re-tracing borders with your brushes…');
+    try {
+      if (analysis) { analysis.parts.brush = brushPart(analysis.W, analysis.H); updateImportance(); }
+      const built = await bordersTarget(source.canvas);
+      msg.target = built.target;
+      transfer.push(built.target.T, built.target.ink, built.target.Wt);
+      current.note = built.note;
+    } catch (err) {
+      busy = false;
+      setStatus('Something went wrong tracing borders:\n' + err.message);
+      console.error(err);
+      return;
+    }
+    if (current?.id !== id) return; // a full run started meanwhile
+  }
   setStatus('Re-fitting the painted areas…');
-  worker.postMessage({ type: 'setModel', id, opts: options(), model, lambdaMap, suppressMap, refit: true });
+  worker.postMessage(msg, transfer);
 }
 
 function scheduleRefit() {
@@ -902,6 +960,7 @@ window.addEventListener('paste', (e) => {
 els.sample.addEventListener('click', makeSample);
 function updateImageType() {
   els.colorOpts.classList.toggle('hidden', els.imageType.value !== 'color');
+  editor.setColorMode(els.imageType.value === 'color' && !source?.svgText);
   drawOverlay();
   updateModelOpts();
 }
@@ -917,9 +976,9 @@ els.imageType.addEventListener('change', () => {
 });
 els.bwMin.addEventListener('change', scheduleRerun);
 {
-  const show = () => { els.boostOut.textContent = `×${els.boost.value}`; els.tolOut.textContent = `${els.tolerance.value} px`; els.floorOut.textContent = els.floor.value; };
+  const show = () => { els.boostOut.textContent = `×${els.boost.value}`; els.tolOut.textContent = `${els.tolerance.value} px`; els.floorOut.textContent = els.floor.value; els.lineWOut.textContent = `×${els.lineW.value}`; };
   show();
-  for (const r of [els.boost, els.tolerance, els.floor]) { r.addEventListener('input', show); r.addEventListener('change', scheduleRerun); }
+  for (const r of [els.boost, els.tolerance, els.floor, els.lineW]) { r.addEventListener('input', show); r.addEventListener('change', scheduleRerun); }
 }
 els.bwMax.addEventListener('change', scheduleRerun);
 els.serverUrl.addEventListener('change', checkModel);
