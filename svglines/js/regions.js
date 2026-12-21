@@ -26,7 +26,7 @@ export function oklab(r, g, b) {
   ];
 }
 
-import { kmeansLabels, slicLabels, felzenszwalbLabels, canny, xdog, gradientMagnitude } from './methods.js';
+import { kmeansLabels, slicLabels, felzenszwalbLabels, voteLabels, dilate, canny, xdog, gradientMagnitude } from './methods.js';
 
 const dist = (a, b) => Math.hypot(a[0] - b[0], a[1] - b[1], a[2] - b[2]);
 
@@ -44,18 +44,17 @@ export function colorTarget(rgba, W, H, opts = {}) {
   const minW = opts.minWidth ?? 1.5 * scale, maxW = opts.maxWidth ?? 6 * scale;
   const minRegion = opts.minRegion ?? Math.max(12, Math.round(N * 0.00004));
 
-  // --- 1. label pixels: palette (default), k-means, k-means with position, or SLIC superpixels
-  let lab, pal;
-  const method = opts.method || 'palette';
-  if (method === 'kmeans' || method === 'kmeansxy') {
-    ({ lab, pal } = kmeansLabels(rgba, W, H, Math.max(2, opts.k || 16), method === 'kmeansxy' ? 1 : 0));
-  } else if (method === 'felzenszwalb') {
-    ({ lab, pal } = felzenszwalbLabels(rgba, W, H, 240 / Math.max(2, opts.k || 16)));
-  } else if (method === 'slic') {
-    ({ lab, pal } = slicLabels(rgba, W, H, Math.max(20, (opts.k || 16) * 50)));
-  } else {
-    ({ lab, pal } = paletteLabels(rgba, W, H, N));
-  }
+  // --- 1. label pixels. Each grouping method labels every pixel; with several, they vote on
+  // every boundary between neighboring pixels (see voteLabels).
+  const k = opts.k || 16;
+  const labelsFor = (m) =>
+    m === 'kmeans' || m === 'kmeansxy' ? kmeansLabels(rgba, W, H, Math.max(2, k), m === 'kmeansxy' ? 1 : 0) :
+    m === 'felzenszwalb' ? felzenszwalbLabels(rgba, W, H, 240 / Math.max(2, k)) :
+    m === 'slic' ? slicLabels(rgba, W, H, Math.max(20, k * 50)) :
+    paletteLabels(rgba, W, H, N);
+  const groups = opts.groups?.length ? opts.groups : [{ m: opts.method || 'palette', w: 1 }];
+  const { lab, pal } = groups.length === 1 ? labelsFor(groups[0].m) :
+    voteLabels(groups.map((g) => ({ ...labelsFor(g.m), w: g.w })), rgba, W, H, opts.groupAgree ?? 0.5);
 
   // --- 2. connected regions (4-connected) of equal label
   const reg = new Int32Array(N).fill(-1);
@@ -155,8 +154,7 @@ export function colorTarget(rgba, W, H, opts = {}) {
     const strength = Math.pow(contrast, 0.7) * (0.35 + 0.65 * size);
     return minW + (maxW - minW) * strength;
   };
-  const T = new Float32Array(N);
-  const stamp = (cx, cy, w) => {
+  const stamp = (T, cx, cy, w) => {
     const r = w / 2 + 1;
     const x0 = Math.max(0, Math.floor(cx - r)), x1 = Math.min(W - 1, Math.ceil(cx + r));
     const y0 = Math.max(0, Math.floor(cy - r)), y1 = Math.min(H - 1, Math.ceil(cy + r));
@@ -167,20 +165,25 @@ export function colorTarget(rgba, W, H, opts = {}) {
       if (c > T[i]) T[i] = c;
     }
   };
-  const edgeMethod = opts.edges || 'borders';
   let borders = 0;
-  if (edgeMethod === 'xdog') {
-    // Ink-drawing lines straight from the image; regions are kept for the Clusters layer.
-    T.set(xdog(rgba, W, H));
-  } else if (edgeMethod === 'canny') {
-    const { edges, strength } = canny(rgba, W, H);
-    for (let i = 0; i < N; i++) if (edges[i]) stamp((i % W) + 0.5, ((i / W) | 0) + 0.5, minW + (maxW - minW) * Math.pow(strength[i], 0.7));
-  } else {
+  let grad = null;
+  const lineFor = (m) => {
+    const T = new Float32Array(N);
+    if (m === 'xdog') {
+      // Ink-drawing lines straight from the image.
+      T.set(xdog(rgba, W, H));
+      return T;
+    }
+    if (m === 'canny') {
+      const { edges, strength } = canny(rgba, W, H);
+      for (let i = 0; i < N; i++) if (edges[i]) stamp(T, (i % W) + 0.5, ((i / W) | 0) + 0.5, minW + (maxW - minW) * Math.pow(strength[i], 0.7));
+      return T;
+    }
     // Region borders. With 'agree', a border is kept only where the image itself has an edge
     // along it, which drops borders that clustering invented inside smooth gradients.
     let keep = null;
-    if (edgeMethod === 'agree') {
-      const g = gradientMagnitude(rgba, W, H, Math.max(1, Math.sqrt(N) / 700));
+    if (m === 'agree') {
+      const g = grad || (grad = gradientMagnitude(rgba, W, H, Math.max(1, Math.sqrt(N) / 700)));
       const sorted = Float32Array.from(g.filter((_, i) => i % 7 === 0)).sort();
       const ref = sorted[Math.floor(sorted.length * 0.9)] || 1e-6;
       const gs = new Map(), gc = new Map();
@@ -188,12 +191,12 @@ export function colorTarget(rgba, W, H, opts = {}) {
         const x = i % W, a = labels[i];
         for (const j of [x < W - 1 ? i + 1 : -1, i < N - W ? i + W : -1]) {
           if (j < 0 || labels[j] === a) continue;
-          const b = labels[j], k = a < b ? a * 1e6 + b : b * 1e6 + a;
-          gs.set(k, (gs.get(k) || 0) + Math.max(g[i], g[j])); gc.set(k, (gc.get(k) || 0) + 1);
+          const b = labels[j], key = a < b ? a * 1e6 + b : b * 1e6 + a;
+          gs.set(key, (gs.get(key) || 0) + Math.max(g[i], g[j])); gc.set(key, (gc.get(key) || 0) + 1);
         }
       }
       keep = new Set();
-      for (const [k, v] of gs) if (v / gc.get(k) > 0.35 * ref) keep.add(k);
+      for (const [key, v] of gs) if (v / gc.get(key) > 0.35 * ref) keep.add(key);
     }
     const pairW = new Map();
     for (let i = 0; i < N; i++) {
@@ -203,12 +206,37 @@ export function colorTarget(rgba, W, H, opts = {}) {
         if (j < 0) continue;
         const b = labels[j];
         if (a === b) continue;
-        const k = a < b ? a * 1e6 + b : b * 1e6 + a;
-        if (keep && !keep.has(k)) continue;
-        let w = pairW.get(k);
-        if (w === undefined) { w = widthFor(a, b); pairW.set(k, w); borders++; }
-        stamp(mx, my, w);
+        const key = a < b ? a * 1e6 + b : b * 1e6 + a;
+        if (keep && !keep.has(key)) continue;
+        let w = pairW.get(key);
+        if (w === undefined) { w = widthFor(a, b); pairW.set(key, w); }
+        stamp(T, mx, my, w);
       }
+    }
+    borders = Math.max(borders, pairW.size);
+    return T;
+  };
+  // Several line methods vote: a line is kept where methods holding at least `lineAgree` of the
+  // total weight draw a line within a couple of pixels, and then drawn as the strongest of them.
+  const lines = opts.lines?.length ? opts.lines : [{ m: opts.edges || 'borders', w: 1 }];
+  let T;
+  if (lines.length === 1) T = lineFor(lines[0].m);
+  else {
+    const maps = lines.map((l) => ({ T: lineFor(l.m), w: l.w }));
+    const total = maps.reduce((a, l) => a + l.w, 0) || 1;
+    const need = Math.max(0.01, opts.lineAgree ?? 0.5) * total - 1e-6;
+    const vote = new Float32Array(N);
+    const reach = opts.lineReach ?? Math.max(1, Math.round(1 + scale));
+    for (const l of maps) {
+      const near = dilate(l.T, W, H, reach, 0.3);
+      for (let i = 0; i < N; i++) if (near[i]) vote[i] += l.w;
+    }
+    T = new Float32Array(N);
+    for (let i = 0; i < N; i++) {
+      if (vote[i] < need) continue;
+      let v = 0;
+      for (const l of maps) if (l.T[i] > v) v = l.T[i];
+      T[i] = v;
     }
   }
   const ink = new Uint8Array(N);

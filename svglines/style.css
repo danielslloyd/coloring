@@ -59,3 +59,12 @@ input[type=text] { font: inherit; font-size: 12px; padding: 4px 6px; border: 1px
 .layerSelect { font-size: 12px; padding: 1px 4px; }
 #underOpacity { width: 70px; vertical-align: middle; }
 .model + .model { margin-top: 8px; }
+
+/* Ensembles: a checkbox and a weight slider per method. */
+.ens { display: flex; flex-direction: column; gap: 4px; padding: 6px 0; border-top: 1px solid #e5e2dc; }
+.ensHead { display: flex; justify-content: space-between; font-weight: 600; }
+.ensHead span { font-weight: 400; font-size: 0.85em; color: #777; }
+.ensRow { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.ensRow label { flex: 1; }
+.ensRow input[type=range] { width: 80px; }
+.ensRow:has(input[type=checkbox]:not(:checked)) input[type=range] { opacity: 0.35; }

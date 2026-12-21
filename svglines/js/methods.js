@@ -390,6 +390,59 @@ export function felzenszwalbLabels(rgba, W, H, scale = 100, minSize = 0) {
   return { lab: out, pal: sum.map((s) => [s[0] / s[3], s[1] / s[3], s[2] / s[3]]) };
 }
 
+/**
+ * Consensus of several labelings: two neighboring pixels stay in one group unless methods
+ * holding at least `agree` of the total weight put a boundary between them. Groups are the
+ * connected pieces that are left. Returns {lab, pal (OKLab means)}.
+ */
+export function voteLabels(maps, rgba, W, H, agree = 0.5) {
+  const N = W * H;
+  const total = maps.reduce((a, m) => a + m.w, 0) || 1;
+  const need = Math.max(0.01, agree) * total - 1e-6;
+  const parent = new Int32Array(N);
+  for (let i = 0; i < N; i++) parent[i] = i;
+  const find = (i) => { while (parent[i] !== i) { parent[i] = parent[parent[i]]; i = parent[i]; } return i; };
+  for (let i = 0; i < N; i++) {
+    const x = i % W;
+    for (const j of [x < W - 1 ? i + 1 : -1, i < N - W ? i + W : -1]) {
+      if (j < 0) continue;
+      let cut = 0;
+      for (const m of maps) if (m.lab[i] !== m.lab[j]) cut += m.w;
+      if (cut < need) { const a = find(i), b = find(j); if (a !== b) parent[a] = b; }
+    }
+  }
+  const lab = labOf(rgba, N);
+  const id = new Map(), out = new Int32Array(N), sum = [];
+  for (let i = 0; i < N; i++) {
+    const r = find(i);
+    let k = id.get(r);
+    if (k === undefined) { k = id.size; id.set(r, k); sum.push([0, 0, 0, 0]); }
+    out[i] = k;
+    const s = sum[k]; s[0] += lab[i * 3]; s[1] += lab[i * 3 + 1]; s[2] += lab[i * 3 + 2]; s[3]++;
+  }
+  return { lab: out, pal: sum.map((s) => [s[0] / s[3], s[1] / s[3], s[2] / s[3]]) };
+}
+
+/** 1 where any pixel within `r` (square) has a value above `thr`. */
+export function dilate(src, W, H, r, thr = 0) {
+  const a = new Uint8Array(W * H), b = new Uint8Array(W * H);
+  for (let i = 0; i < a.length; i++) a[i] = src[i] > thr ? 1 : 0;
+  for (let y = 0; y < H; y++) {
+    let run = -1e9;
+    for (let x = 0; x < W; x++) { if (a[y * W + x]) run = x; if (x - run <= r) b[y * W + x] = 1; }
+    run = 1e9;
+    for (let x = W - 1; x >= 0; x--) { if (a[y * W + x]) run = x; if (run - x <= r) b[y * W + x] = 1; }
+  }
+  a.fill(0);
+  for (let x = 0; x < W; x++) {
+    let run = -1e9;
+    for (let y = 0; y < H; y++) { if (b[y * W + x]) run = y; if (y - run <= r) a[y * W + x] = 1; }
+    run = 1e9;
+    for (let y = H - 1; y >= 0; y--) { if (b[y * W + x]) run = y; if (run - y <= r) a[y * W + x] = 1; }
+  }
+  return a;
+}
+
 // ---------------------------------------------------------------- edges
 
 function grayOf(rgba, N) {
@@ -411,9 +464,9 @@ export function gradientMagnitude(rgba, W, H, sigma = 1) {
  * Canny edges: gradient, non-maximum suppression, hysteresis. Thresholds are fractions of the
  * 98th-percentile gradient. Returns {edges: Uint8Array, strength: Float32Array} (strength 0..1).
  */
-export function canny(rgba, W, H, { sigma = 0, low = 0.12, high = 0.3 } = {}) {
+export function canny(rgba, W, H, { sigma = 0, low = 0.3, high = 0.6 } = {}) {
   const N = W * H;
-  const s = sigma || Math.max(1, Math.max(W, H) / 600);
+  const s = sigma || Math.max(1, Math.max(W, H) / 400);
   const g = blur(grayOf(rgba, N), W, H, s);
   const [gx, gy] = sobelXY(g, W, H);
   const mag = new Float32Array(N);
